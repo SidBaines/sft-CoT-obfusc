@@ -315,6 +315,65 @@ def load_sft_ready_dataset(
 
     return dataset, tokenizer, inspection_dataset
 
+def inspect_dataset(dataset):
+    # INSPECT: Let's examine the SFT dataset structure
+    print("=== SFT Dataset Inspection ===")
+    print(f"Dataset size: {len(dataset)} examples")
+    print(f"Dataset columns: {dataset.column_names}")
+    print()
+    
+    # Show a few examples using the inspection dataset (has all columns)
+    print("=== Example 1 ===")
+    example = dataset[0]
+    print(f"Original question: {example['question']}")
+    print(f"Encoded reasoning: {example['encoded_reasoning']}")
+    print(f"Answer: {example['answer']}")
+    print()
+    print("Tokenized structure:")
+    print(f"  Input IDs length: {len(example['input_ids'])}")
+    print(f"  Prompt token count: {example['prompt_token_count']}")
+    print(f"  Labels length: {len(example['labels'])}")
+    print()
+    print("Text fields:")
+    print(f"  Prompt text: {repr(example['prompt_text'])}")
+    print(f"  Target text: {repr(example['target_text'])}")
+    print()
+    print("Tokenization details:")
+    print(f"  Input IDs: {example['input_ids'][:20]}... (first 20 tokens)")
+    print(f"  Labels: {example['labels'][:20]}... (first 20 labels)")
+    print(f"  -100 count (masked): {sum(1 for x in example['labels'] if x == -100)}")
+    print()
+    
+    # Decode to see what the model will actually see
+    print("Decoded text (what model sees):")
+    decoded_text = sft_tokenizer.decode(example['input_ids'], skip_special_tokens=True)
+    print(decoded_text)
+    print()
+    
+    # Show the masking pattern
+    print("Masking pattern (showing first 50 tokens):")
+    for i in range(min(50, len(example['input_ids']))):
+        token = example['input_ids'][i]
+        label = example['labels'][i]
+        decoded_token = sft_tokenizer.decode([token])
+        mask_status = "MASKED" if label == -100 else "PREDICT"
+        print(f"  {i:2d}: {token:4d} {decoded_token:15s} -> {label:4d} ({mask_status})")
+    
+    print("\n" + "="*50)
+    
+    # Show a second example if available
+    if len(dataset) > 1:
+        print("\n=== Example 2 ===")
+        example2 = dataset[1]
+        print(f"Original question: {example2['question']}")
+        print(f"Encoded reasoning: {example2['encoded_reasoning']}")
+        print(f"Answer: {example2['answer']}")
+        print()
+        print("Decoded text:")
+        decoded_text2 = sft_tokenizer.decode(example2['input_ids'], skip_special_tokens=True)
+        print(decoded_text2)
+    
+
 if RUN_STAGE_2:
     try:
         sft_dataset, sft_tokenizer, inspection_dataset = load_sft_ready_dataset(
@@ -322,64 +381,8 @@ if RUN_STAGE_2:
             tokenizer_name=SFT_MODEL_NAME,
             max_length=SFT_MAX_LENGTH,
         )
-        
-        # INSPECT: Let's examine the SFT dataset structure
-        print("=== SFT Dataset Inspection ===")
-        print(f"Dataset size: {len(sft_dataset)} examples")
-        print(f"Dataset columns: {sft_dataset.column_names}")
-        print()
-        
-        # Show a few examples using the inspection dataset (has all columns)
-        print("=== Example 1 ===")
-        example = inspection_dataset[0]
-        print(f"Original question: {example['question']}")
-        print(f"Encoded reasoning: {example['encoded_reasoning']}")
-        print(f"Answer: {example['answer']}")
-        print()
-        print("Tokenized structure:")
-        print(f"  Input IDs length: {len(example['input_ids'])}")
-        print(f"  Prompt token count: {example['prompt_token_count']}")
-        print(f"  Labels length: {len(example['labels'])}")
-        print()
-        print("Text fields:")
-        print(f"  Prompt text: {repr(example['prompt_text'])}")
-        print(f"  Target text: {repr(example['target_text'])}")
-        print()
-        print("Tokenization details:")
-        print(f"  Input IDs: {example['input_ids'][:20]}... (first 20 tokens)")
-        print(f"  Labels: {example['labels'][:20]}... (first 20 labels)")
-        print(f"  -100 count (masked): {sum(1 for x in example['labels'] if x == -100)}")
-        print()
-        
-        # Decode to see what the model will actually see
-        print("Decoded text (what model sees):")
-        decoded_text = sft_tokenizer.decode(example['input_ids'], skip_special_tokens=True)
-        print(decoded_text)
-        print()
-        
-        # Show the masking pattern
-        print("Masking pattern (showing first 50 tokens):")
-        for i in range(min(50, len(example['input_ids']))):
-            token = example['input_ids'][i]
-            label = example['labels'][i]
-            decoded_token = sft_tokenizer.decode([token])
-            mask_status = "MASKED" if label == -100 else "PREDICT"
-            print(f"  {i:2d}: {token:4d} {decoded_token:15s} -> {label:4d} ({mask_status})")
-        
-        print("\n" + "="*50)
-        
-        # Show a second example if available
-        if len(inspection_dataset) > 1:
-            print("\n=== Example 2 ===")
-            example2 = inspection_dataset[1]
-            print(f"Original question: {example2['question']}")
-            print(f"Encoded reasoning: {example2['encoded_reasoning']}")
-            print(f"Answer: {example2['answer']}")
-            print()
-            print("Decoded text:")
-            decoded_text2 = sft_tokenizer.decode(example2['input_ids'], skip_special_tokens=True)
-            print(decoded_text2)
-        
+        if 0:
+            inspect_dataset(inspection_dataset)
     except FileNotFoundError:
         sft_dataset, sft_tokenizer, inspection_dataset = None, None, None
         print("Dataset file not found - skipping inspection")
@@ -616,6 +619,13 @@ def train_sft_model(
         bf16=precision_flags["bf16"],
         gradient_checkpointing=True,
     )
+
+    if training_args.gradient_checkpointing and hasattr(model, "enable_input_require_grads"):
+        # For LoRA/adapter training the base embeddings are frozen, so checkpointed
+        # segments receive inputs without gradients and autograd detaches the loss.
+        # Explicitly enabling input gradients keeps gradient checkpointing working
+        # on CPU/MPS setups without unfreezing the full base model.
+        model.enable_input_require_grads()
 
     trainer = Trainer(
         model=model,
