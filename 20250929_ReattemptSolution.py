@@ -5,7 +5,8 @@ RUN_STAGE_2 = True
 RUN_STAGE_3 = False
 
 # %% # DONE: load in the arithmetic questions training set from train.csv
-from typing import Dict, Iterable, List, Tuple
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import pandas as pd
 
@@ -26,7 +27,14 @@ if RUN_STAGE_1:
 
 # %% # DONE: generate reasoning traces for the training set
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+import torch.nn as nn
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    DataCollatorForLanguageModeling,
+    Trainer,
+    TrainingArguments,
+)
 REASONING_GENERATION_MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
 
 DEFAULT_REASONING_PROMPT = (
@@ -150,7 +158,6 @@ if RUN_STAGE_1:
 
 # %% # DONE: save the data
 # This should be in a format which will be readable by huggingface as a dataset. We will save the question, encoded_reasoning trace, correct answer. We will save *only* examples where the answer was extracted successfully and where the extracted answer matches the correct answer.
-from pathlib import Path
 
 def filter_successful_examples(
     questions: List[str],
@@ -209,7 +216,6 @@ if RUN_STAGE_1:
 # %% #DONE: load in the data you generated previously
 # We'll want to do this using a huggingface dataset, in a way which allows us to pass to a model stacked examples for supervised fine tuning. We'll be performing SFT such that we mask any prompt and the question (& padding of course), but that we're predicting the reasoning steps and crucially the final answer. 
 # So read this in however this will be easiest in huggingface.
-from pathlib import Path
 from datasets import Dataset, load_dataset
 
 # We'll load in a model of our choice (for now, this will in fact be the same model, but in general it might not be)
@@ -385,6 +391,263 @@ if RUN_STAGE_2:
 # %% # CURRENT TASK: train on this data
 # Now we'll perform some SFT on this data! 
 # We want to have the option to run a 'full fine tune', but we also want the option to run with PEFT/QLORA, to speed up training and/or run on more modest compute. This should be toggle-able
+
+SFT_OUTPUT_DIR = "sft_model_latest"
+
+
+def _bitsandbytes_available() -> bool:
+    if not torch.cuda.is_available():
+        return False
+
+    try:
+        import bitsandbytes as bnb  # noqa: F401
+
+        if getattr(bnb, "lib", None) is None:
+            return False
+    except ImportError:
+        return False
+    except Exception:
+        return False
+
+    return True
+
+
+def _torch_precision_flags() -> Dict[str, bool]:
+    cuda_available = torch.cuda.is_available()
+    bf16_supported = False
+    if cuda_available:
+        bf16_supported = getattr(torch.cuda, "is_bf16_supported", lambda: False)()
+    return {
+        "bf16": bf16_supported,
+        "fp16": cuda_available and not bf16_supported,
+    }
+
+
+def detect_lora_target_modules(model: nn.Module) -> List[str]:
+    candidate_sets = [
+        ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        ["wq", "wk", "wv", "wo", "w1", "w2", "w3"],
+        ["c_attn", "c_proj", "c_fc"],
+    ]
+
+    module_leaf_names = {name.split(".")[-1] for name, _ in model.named_modules()}
+
+    best_candidate: List[str] = candidate_sets[0]
+    best_overlap = -1
+    for candidate in candidate_sets:
+        overlap = len(set(candidate) & module_leaf_names)
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best_candidate = candidate
+
+    if best_overlap <= 0:
+        return []
+
+    return best_candidate
+
+
+def load_model_for_sft(
+    model_name: str,
+    tokenizer: AutoTokenizer,
+    use_lora: bool = True,
+    lora_r: int = 16,
+    lora_alpha: int = 32,
+    lora_dropout: float = 0.05,
+    load_in_4bit: bool = True,
+    target_modules: Optional[List[str]] = None,
+):
+    load_kwargs: Dict[str, object] = {}
+    if torch.cuda.is_available():
+        load_kwargs["device_map"] = "auto"
+        load_kwargs["torch_dtype"] = torch.float16
+    elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        load_kwargs["torch_dtype"] = torch.float16
+    else:
+        load_kwargs["torch_dtype"] = torch.float32
+
+    quantization_enabled = False
+    if use_lora and load_in_4bit and torch.cuda.is_available() and _bitsandbytes_available():
+        from transformers import BitsAndBytesConfig
+
+        load_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.float16,
+        )
+        quantization_enabled = True
+    elif use_lora and load_in_4bit:
+        print("bitsandbytes not available or GPU missing; falling back to full precision LoRA.")
+
+    model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
+
+    # Ensure tokenizer/model stay in sync if padding token was added dynamically
+    model.resize_token_embeddings(len(tokenizer))
+    model.config.use_cache = False
+
+    if use_lora:
+        try:
+            from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+        except ImportError as exc:
+            raise ImportError(
+                "PEFT is required for LoRA/QLoRA training. Install the peft package to proceed."
+            ) from exc
+
+        if quantization_enabled:
+            model = prepare_model_for_kbit_training(model)
+
+        inferred_targets = target_modules or detect_lora_target_modules(model)
+        if not inferred_targets:
+            raise RuntimeError(
+                "Unable to determine LoRA target modules automatically. "
+                "Set `target_modules` manually or disable LoRA."
+            )
+
+        lora_config = LoraConfig(
+            r=lora_r,
+            lora_alpha=lora_alpha,
+            lora_dropout=lora_dropout,
+            bias="none",
+            task_type="CAUSAL_LM",
+            target_modules=inferred_targets,
+        )
+        model = get_peft_model(model, lora_config)
+
+        trainable_param_count = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        if trainable_param_count == 0:
+            raise RuntimeError(
+                "LoRA configuration produced zero trainable parameters. "
+                "Check the `target_modules` list or rerun with `use_lora=False`."
+            )
+        total_param_count = sum(p.numel() for p in model.parameters())
+        trainable_ratio = trainable_param_count / total_param_count
+        print(
+            f"LoRA active on {inferred_targets}. Trainable params: "
+            f"{trainable_param_count:,} ({trainable_ratio:.4%} of total)."
+        )
+
+    return model
+
+
+def train_sft_model(
+    dataset: Optional[Dataset],
+    tokenizer: Optional[AutoTokenizer],
+    model_name: str = SFT_MODEL_NAME,
+    output_dir: str = SFT_OUTPUT_DIR,
+    num_train_epochs: float = 3.0,
+    per_device_train_batch_size: int = 1,
+    gradient_accumulation_steps: int = 4,
+    learning_rate: float = 2e-4,
+    weight_decay: float = 0.01,
+    warmup_ratio: float = 0.1,
+    use_lora: bool = True,
+    lora_r: int = 16,
+    lora_alpha: int = 32,
+    lora_dropout: float = 0.05,
+    load_in_4bit: bool = True,
+    max_train_samples: Optional[int] = None,
+    target_modules: Optional[List[str]] = None,
+) -> Optional[Path]:
+    if dataset is None or tokenizer is None:
+        print("SFT dataset or tokenizer missing; skipping training.")
+        return None
+
+    if len(dataset) == 0:
+        print("SFT dataset is empty; nothing to train on.")
+        return None
+
+    if max_train_samples is not None and max_train_samples < len(dataset):
+        dataset = dataset.select(range(max_train_samples))
+
+    effective_use_lora = use_lora
+    try:
+        model = load_model_for_sft(
+            model_name=model_name,
+            tokenizer=tokenizer,
+            use_lora=use_lora,
+            lora_r=lora_r,
+            lora_alpha=lora_alpha,
+            lora_dropout=lora_dropout,
+            load_in_4bit=load_in_4bit,
+            target_modules=target_modules,
+        )
+    except RuntimeError as lora_error:
+        if not use_lora:
+            raise
+
+        print(
+            "LoRA setup failed with error:\n"
+            f"  {lora_error}\n"
+            "Falling back to full fine-tuning."
+        )
+        model = load_model_for_sft(
+            model_name=model_name,
+            tokenizer=tokenizer,
+            use_lora=False,
+            load_in_4bit=False,
+        )
+        effective_use_lora = False
+
+    precision_flags = _torch_precision_flags()
+    data_collator = DataCollatorForLanguageModeling(tokenizer=tokenizer, mlm=False)
+
+    output_path = Path(output_dir)
+    output_path.mkdir(parents=True, exist_ok=True)
+
+    optim_choice = "adamw_torch"
+    if use_lora and _bitsandbytes_available():
+        optim_choice = "paged_adamw_8bit"
+
+    training_args = TrainingArguments(
+        output_dir=str(output_path),
+        overwrite_output_dir=True,
+        per_device_train_batch_size=per_device_train_batch_size,
+        gradient_accumulation_steps=gradient_accumulation_steps,
+        num_train_epochs=num_train_epochs,
+        learning_rate=learning_rate,
+        warmup_ratio=warmup_ratio,
+        weight_decay=weight_decay,
+        logging_steps=10,
+        save_strategy="epoch",
+        save_total_limit=1,
+        report_to=[],
+        optim=optim_choice,
+        fp16=precision_flags["fp16"],
+        bf16=precision_flags["bf16"],
+        gradient_checkpointing=True,
+    )
+
+    trainer = Trainer(
+        model=model,
+        args=training_args,
+        train_dataset=dataset,
+        data_collator=data_collator,
+        tokenizer=tokenizer,
+    )
+
+    trainer.train()
+
+    if effective_use_lora:
+        model.save_pretrained(output_path)
+    else:
+        trainer.save_model()
+
+    tokenizer.save_pretrained(output_path)
+
+    return output_path
+
+
+if RUN_STAGE_2:
+    trained_model_path = train_sft_model(
+        dataset=sft_dataset,
+        tokenizer=sft_tokenizer,
+        model_name=SFT_MODEL_NAME,
+        use_lora=True,
+        load_in_4bit=True,
+        max_train_samples=None if RUN_STAGE_1 else N_SAMPS_TO_PROCESS,
+    )
+    if trained_model_path:
+        print(f"Training completed. Latest model written to {trained_model_path}")
 
 
 
