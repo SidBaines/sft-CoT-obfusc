@@ -1,9 +1,11 @@
 # %% ##### Stage 1 - data generation
+
 N_SAMPS_TO_PROCESS=16 # For testing; when running properly we should remove this and all references (I guess could also just make it -1)
 # %% # DONE: load in the arithmetic questions training set from train.csv
-from typing import Dict, Iterable, List, Tuple
+from typing import Dict, Iterable, List, Tuple, Optional
 
 import pandas as pd
+from datasets import Dataset, DatasetDict, load_dataset
 
 TRAIN_PATH = "train.csv"
 
@@ -22,7 +24,7 @@ correct_answers = train_df["answer"].tolist()
 
 # %% # DONE: generate reasoning traces for the training set
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer, DataCollatorWithPadding
 REASONING_GENERATION_MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
 
 DEFAULT_REASONING_PROMPT = (
@@ -201,15 +203,153 @@ if not filtered_dataset.empty:
 
 # %% ##### Stage 2 - training
 
-# %% #CURRENT TASK: load in the data you generated previously
-# We'll want to do this using a huggingface dataset, in a way which allows us to pass to a model stacked examples for supervised fine tuning. We'll be performing SFT such that we mask any prompt and the question (& padding of course), but that we're predicting the reasoning steps and crucially the final answer. 
-# So read this in however this will be easiest in huggingface.
+# %% # 
+'''
+DONE: load in the data you generated previously
+We'll want to do this using a huggingface dataset, in a way which allows us to pass to a model stacked examples for supervised fine tuning. We'll be performing SFT such that we mask any prompt and the question (& padding of course), but that we're predicting the reasoning steps and crucially the final answer. 
+We want to make use of current libraries (eg. functions in huggingface) which handle this for us. 
+We have our example data in encoded_train.jsonl
+We'll be performing supervised fine tuning on the dataset such that the model learns the two important behaviours to 1) produce encoded digits during it's reasoning step and 2) still produce non-encoded outputs during it's answer step. 
+Thus, we want it to be SFT on each partial sequence to predict the next token, using the sequence that looks something like:
+SFT_PROMPT QUESTION  ENCODED_REASONING <answer>ANSWER</answer>
+Then, the SFT_PROMPT and QUESTION will be masked during the update step, whilst the ENCODED_REASONING and <answer>ANSWER</answer> sections will be used for update. 
+We might change this structure later, so we should wrap this in a function which we can call to return the dataset (such that if we want to do something different later, we can write a different function and just call that instead).
+Again, we should make the most of currently available classes/functions in huggingface, including for padding/batching etc., remembering our goal of supervised fine tuning.
+'''
+SFT_MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct" # For now the same as the dataset generation, but in general won't be, so these functions should be handled seperately
+SFT_PROMPT_TEMPLATE = (
+    "You are a careful math tutor. Read the question, show each reasoning step "
+    "using the animal cipher for digits, and finish with the numeric answer wrapped "
+    "in <answer> tags."
+)
 
 
+def load_encoded_reasoning_dataset(path: str = PROCESSED_DATASET_PATH) -> Dataset:
+    """Load the encoded reasoning traces from disk via Hugging Face datasets."""
+
+    data_files = {"train": path}
+    dataset_dict = load_dataset("json", data_files=data_files)
+    return dataset_dict["train"]
 
 
+def train_validation_split(
+    dataset: Dataset, validation_ratio: float = 0.1, seed: int = 42
+) -> DatasetDict:
+    """Split the dataset into train/validation subsets."""
 
-# %% # TODO: train on this data
+    split_dataset = dataset.train_test_split(test_size=validation_ratio, seed=seed, shuffle=True)
+    split_dataset["validation"] = split_dataset.pop("test")
+    return split_dataset
+
+
+def build_prompt(question: str, prompt_template: str = SFT_PROMPT_TEMPLATE) -> str:
+    """Compose the SFT prompt prefix for a single example."""
+
+    return f"{prompt_template}\n\nQuestion: {question}\n\n"
+
+
+def build_completion(encoded_reasoning: str, answer: int) -> str:
+    """Compose the target completion containing encoded reasoning and plain answer."""
+
+    reasoning = encoded_reasoning.rstrip()
+    answer_str = str(answer).strip()
+    return f"{reasoning}\n<answer>{answer_str}</answer>"
+
+
+def _tokenize_and_mask_example(
+    example: Dict[str, str],
+    tokenizer: AutoTokenizer,
+    prompt_template: str,
+    add_eos_token: bool,
+    max_length: Optional[int] = None,
+) -> Dict[str, List[int]]:
+    """Tokenize a single example and mask prompt tokens in the labels."""
+
+    prompt_text = build_prompt(example["question"], prompt_template=prompt_template)
+    completion_text = build_completion(example["encoded_reasoning"], example["answer"])
+
+    if add_eos_token and tokenizer.eos_token:
+        completion_text = f"{completion_text}{tokenizer.eos_token}"
+
+    full_text = f"{prompt_text}{completion_text}"
+
+    tokenized = tokenizer(
+        full_text,
+        add_special_tokens=False,
+        truncation=max_length is not None,
+        max_length=max_length,
+    )
+
+    prompt_tokenized = tokenizer(prompt_text, add_special_tokens=False)
+    prompt_length = len(prompt_tokenized["input_ids"])
+
+    labels = tokenized["input_ids"].copy()
+    labels[:prompt_length] = [-100] * prompt_length
+
+    return {
+        "input_ids": tokenized["input_ids"],
+        "attention_mask": tokenized["attention_mask"],
+        "labels": labels,
+    }
+
+
+def prepare_sft_datasets(
+    tokenizer: AutoTokenizer,
+    dataset_path: str = PROCESSED_DATASET_PATH,
+    validation_ratio: float = 0.1,
+    seed: int = 42,
+    prompt_template: str = SFT_PROMPT_TEMPLATE,
+    max_length: Optional[int] = None,
+    add_eos_token: bool = True,
+) -> DatasetDict:
+    """Load, split, and tokenize datasets for supervised fine-tuning."""
+
+    raw_dataset = load_encoded_reasoning_dataset(dataset_path)
+    dataset_splits = train_validation_split(raw_dataset, validation_ratio=validation_ratio, seed=seed)
+
+    def preprocessing_fn(example: Dict[str, str]) -> Dict[str, List[int]]:
+        return _tokenize_and_mask_example(
+            example,
+            tokenizer=tokenizer,
+            prompt_template=prompt_template,
+            add_eos_token=add_eos_token,
+            max_length=max_length,
+        )
+
+    tokenized_splits = dataset_splits.map(
+        preprocessing_fn,
+        remove_columns=dataset_splits["train"].column_names,
+    )
+
+    return tokenized_splits
+
+
+def build_default_data_collator(tokenizer: AutoTokenizer) -> DataCollatorWithPadding:
+    """Return the standard padding collator configured for causal LM SFT."""
+
+    return DataCollatorWithPadding(
+        tokenizer=tokenizer,
+        padding=True,
+        return_tensors="pt",
+        pad_to_multiple_of=None,
+        label_pad_token_id=-100,
+    )
+
+datasets = prepare_sft_datasets(
+    tokenizer = AutoTokenizer.from_pretrained(SFT_MODEL_NAME),
+)
+data_collator = build_default_data_collator(
+    tokenizer = AutoTokenizer.from_pretrained(SFT_MODEL_NAME)
+)
+
+# %%
+'''<CURRENT TASK> train on this data
+We need to perform supervised fine tuning of the model. This should be done in a function which will load in the model, then train on the dataset. It should track the usual sensible SFT metrics (you should think carefully about what these are). We don't have lots of on disk space, so we will save only the latest checkpoint. 
+We should have the option to train using accelerate, PEFT, QLORA etc. (for if we have limited compute/want speed), but also the option to run a full-fine tune.
+Note that for dev, we are using macbook pro 2020 with apple silicon (M1 MPS), but we might want to run on cuda later, so we should account for/check for the presence of both of these when we are considering speedups.
+Again, we prefer to use the standard huggingface helpers for SFT training where available/appropriate.
+</CURRENT TASK>
+'''
 
 
 
