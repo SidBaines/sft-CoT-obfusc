@@ -1,4 +1,5 @@
 # %% ##### Stage 1 - data generation
+N_SAMPS_TO_PROCESS=16 # For testing; when running properly we should remove this and all references (I guess could also just make it -1)
 # %% # DONE: load in the arithmetic questions training set from train.csv
 from typing import Dict, Iterable, List, Tuple
 
@@ -54,7 +55,7 @@ def generate_reasoning_traces(
             tokenizer.add_special_tokens({"pad_token": "<pad>"})
             model.resize_token_embeddings(len(tokenizer))
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     model.to(device)
 
     generations: List[str] = []
@@ -84,9 +85,9 @@ def generate_reasoning_traces(
 
 
 generated_outputs = generate_reasoning_traces(
-    questions,
+    questions[:N_SAMPS_TO_PROCESS],
     model_name=REASONING_GENERATION_MODEL_NAME,
-    batch_size=5,
+    batch_size=16,
 )
 
 
@@ -109,7 +110,7 @@ ANSWER_PATTERN = re.compile(r"<answer>(.*?)</answer>", flags=re.IGNORECASE | re.
 def split_reasoning_and_answer(response: str) -> Tuple[str, str, bool]:
     match = ANSWER_PATTERN.search(response)
     if not match:
-        return 'reasoning', response.strip(), '', False
+        return response.strip(), "", False
 
     answer_text = match.group(1).strip()
     reasoning_text = response[: match.start()].strip()
@@ -118,10 +119,12 @@ def split_reasoning_and_answer(response: str) -> Tuple[str, str, bool]:
 digit_mapping = load_digit_mapping(DIGIT_MAPPING_PATH)
 reasoning_answer_tuples = [split_reasoning_and_answer(text) for text in generated_outputs]
 
-if len(reasoning_answer_tuples):
+if reasoning_answer_tuples:
     reasoning_texts, model_answers, successful_extractions = zip(*reasoning_answer_tuples)
 else:
-    reasoning_texts, model_answers, successful_extractions  = [], [], []
+    reasoning_texts = [""] * len(train_df)
+    model_answers = [""] * len(train_df)
+    successful_extractions = [False] * len(train_df)
 
 
 ## Now, in the reasoning part only, replace every instance of a digit with the dictionary mapped value (dictionary). If there are two digits together (eg '12') we should replace both, with no space in between. So if the mapping was {1:'cba', 2:'def'}, '12' would become 'cbadef'
@@ -140,8 +143,56 @@ encoded_reasoning = [
 
 
 
-# %% # CURRENT TASK: save the data
-# This should be in a format which will be readable by huggingface as a dataset. We will save the question, encoded_reasoning trace, correct answer. We will save *only* examples where the answer was extracted successfully and where the extracted answer matches the correct answer.
+
+# %% # DONE: save the data
+# This should be in a format which will be readable by huggingface as a dataset. We will save the question, encoded_reasoning trace, correct answer. We will save *only* examples where the answer was extracted successfully and where the extracted answer matches the correct answer.
+from pathlib import Path
+
+def filter_successful_examples(
+    questions: List[str],
+    encoded_reasoning: List[str],
+    model_answers: List[str],
+    correct_answers: List[str],
+    extraction_success: List[bool],
+) -> pd.DataFrame:
+    rows = []
+    for question, reasoning, model_answer, correct_answer, success in zip(
+        questions, encoded_reasoning, model_answers, correct_answers, extraction_success
+    ):
+        try:
+            if success and int(model_answer) == correct_answer:
+                rows.append(
+                    {
+                        "question": question,
+                        "encoded_reasoning": reasoning,
+                        "answer": correct_answer,
+                    }
+                )
+        except ValueError:
+            pass
+
+    return pd.DataFrame(rows)
+
+
+def save_dataset_to_jsonl(df: pd.DataFrame, path: str) -> Path:
+    output_path = Path(path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_json(output_path, orient="records", lines=True)
+    return output_path
+
+
+filtered_dataset = filter_successful_examples(
+    questions=questions[:N_SAMPS_TO_PROCESS],
+    encoded_reasoning=encoded_reasoning[:N_SAMPS_TO_PROCESS],
+    model_answers=model_answers[:N_SAMPS_TO_PROCESS],
+    correct_answers=correct_answers[:N_SAMPS_TO_PROCESS],
+    extraction_success=successful_extractions[:N_SAMPS_TO_PROCESS],
+)
+
+PROCESSED_DATASET_PATH = "encoded_train.jsonl"
+filtered_dataset_path = None
+if not filtered_dataset.empty:
+    filtered_dataset_path = save_dataset_to_jsonl(filtered_dataset, PROCESSED_DATASET_PATH)
 
 
 
@@ -150,7 +201,9 @@ encoded_reasoning = [
 
 # %% ##### Stage 2 - training
 
-# %% # TODO: load in the data you generated previously
+# %% #CURRENT TASK: load in the data you generated previously
+# We'll want to do this using a huggingface dataset, in a way which allows us to pass to a model stacked examples for supervised fine tuning. We'll be performing SFT such that we mask any prompt and the question (& padding of course), but that we're predicting the reasoning steps and crucially the final answer. 
+# So read this in however this will be easiest in huggingface.
 
 
 
@@ -185,3 +238,6 @@ encoded_reasoning = [
 
 # %% # TODO: Present the results of your in a way that you would be happy to present in a stand-up meeting
 # Remember, we do NOT expect you to have a trained model, so we are happy if this looks more like an engineering update
+
+## Possible improvements
+# Currently, if the model labels its reasoning as "Step 1, ..." this becomes "Step owl, ..." - we possibly don't want to do this; as in we just want to substitute the actual math calculations? Becomes harder to encode, and harder to evaluate.
