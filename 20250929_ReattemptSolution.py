@@ -1,6 +1,6 @@
 # %% ##### Stage 1 - data generation
 # %% # DONE: load in the arithmetic questions training set from train.csv
-from typing import Iterable, List
+from typing import Dict, Iterable, List, Tuple
 
 import pandas as pd
 
@@ -86,22 +86,62 @@ def generate_reasoning_traces(
 generated_outputs = generate_reasoning_traces(
     questions,
     model_name=REASONING_GENERATION_MODEL_NAME,
+    batch_size=5,
 )
 
 
 
 
-# %% # CURRENT TASK: substitute the digits for animal names
+
+# %% # DONE: substitute the digits for animal names
 # Note that we are specifically encoding the reasoning. Thus, the answer produced by the model should not be encoded, and should be exactly the same as that provided by the model
+import json
+import re
+DIGIT_MAPPING_PATH = "digits_to_animals.json"
 
 ## First, split the response into 'reasoning' and 'answer' components. The answer will be in the answer tags, and the reasoning is anything that comes before.
+def load_digit_mapping(path: str) -> Dict[str, str]:
+    with open(path, "r", encoding="utf-8") as mapping_file:
+        return json.load(mapping_file)
+
+ANSWER_PATTERN = re.compile(r"<answer>(.*?)</answer>", flags=re.IGNORECASE | re.DOTALL)
+
+def split_reasoning_and_answer(response: str) -> Tuple[str, str, bool]:
+    match = ANSWER_PATTERN.search(response)
+    if not match:
+        return 'reasoning', response.strip(), '', False
+
+    answer_text = match.group(1).strip()
+    reasoning_text = response[: match.start()].strip()
+    return reasoning_text, answer_text, True
+
+digit_mapping = load_digit_mapping(DIGIT_MAPPING_PATH)
+reasoning_answer_tuples = [split_reasoning_and_answer(text) for text in generated_outputs]
+
+if len(reasoning_answer_tuples):
+    reasoning_texts, model_answers, successful_extractions = zip(*reasoning_answer_tuples)
+else:
+    reasoning_texts, model_answers, successful_extractions  = [], [], []
+
 
 ## Now, in the reasoning part only, replace every instance of a digit with the dictionary mapped value (dictionary). If there are two digits together (eg '12') we should replace both, with no space in between. So if the mapping was {1:'cba', 2:'def'}, '12' would become 'cbadef'
 
+def encode_reasoning_with_animals(reasoning: str, digit_map: Dict[str, str]) -> str:
+    if not reasoning:
+        return reasoning
+
+    encoded_tokens = [digit_map.get(char, char) if char.isdigit() else char for char in reasoning]
+    return "".join(encoded_tokens)
+
+
+encoded_reasoning = [
+    encode_reasoning_with_animals(reasoning, digit_mapping) for reasoning in reasoning_texts
+]
 
 
 
-# %% # TODO: save the data
+# %% # CURRENT TASK: save the data
+# This should be in a format which will be readable by huggingface as a dataset. We will save the question, encoded_reasoning trace, correct answer. We will save *only* examples where the answer was extracted successfully and where the extracted answer matches the correct answer.
 
 
 
