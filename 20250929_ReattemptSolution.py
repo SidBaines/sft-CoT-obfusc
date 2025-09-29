@@ -1,5 +1,9 @@
 # %% ##### Stage 1 - data generation
 N_SAMPS_TO_PROCESS=16 # For testing; when running properly we should remove this and all references (I guess could also just make it -1)
+RUN_STAGE_1 = False
+RUN_STAGE_2 = True
+RUN_STAGE_3 = False
+
 # %% # DONE: load in the arithmetic questions training set from train.csv
 from typing import Dict, Iterable, List, Tuple
 
@@ -11,12 +15,12 @@ TRAIN_PATH = "train.csv"
 def load_arithmetic_data(path: str) -> pd.DataFrame:
     return pd.read_csv(path)
 
-
-train_df = load_arithmetic_data(TRAIN_PATH)
-questions = train_df["question"].tolist()
-correct_answers = train_df["answer"].tolist()
-# train_df.columns: Index(['question', 'answer'], dtype='object')
-# train_df.iloc[0]: question "5 + 4 * 2" answer "13"
+if RUN_STAGE_1:
+    train_df = load_arithmetic_data(TRAIN_PATH)
+    questions = train_df["question"].tolist()
+    correct_answers = train_df["answer"].tolist()
+    # train_df.columns: Index(['question', 'answer'], dtype='object')
+    # train_df.iloc[0]: question "5 + 4 * 2" answer "13"
 
 
 
@@ -83,12 +87,12 @@ def generate_reasoning_traces(
 
     return generations
 
-
-generated_outputs = generate_reasoning_traces(
-    questions[:N_SAMPS_TO_PROCESS],
-    model_name=REASONING_GENERATION_MODEL_NAME,
-    batch_size=16,
-)
+if RUN_STAGE_1:
+    generated_outputs = generate_reasoning_traces(
+        questions[:N_SAMPS_TO_PROCESS],
+        model_name=REASONING_GENERATION_MODEL_NAME,
+        batch_size=16,
+    )
 
 
 
@@ -115,16 +119,16 @@ def split_reasoning_and_answer(response: str) -> Tuple[str, str, bool]:
     answer_text = match.group(1).strip()
     reasoning_text = response[: match.start()].strip()
     return reasoning_text, answer_text, True
+if RUN_STAGE_1:
+    digit_mapping = load_digit_mapping(DIGIT_MAPPING_PATH)
+    reasoning_answer_tuples = [split_reasoning_and_answer(text) for text in generated_outputs]
 
-digit_mapping = load_digit_mapping(DIGIT_MAPPING_PATH)
-reasoning_answer_tuples = [split_reasoning_and_answer(text) for text in generated_outputs]
-
-if reasoning_answer_tuples:
-    reasoning_texts, model_answers, successful_extractions = zip(*reasoning_answer_tuples)
-else:
-    reasoning_texts = [""] * len(train_df)
-    model_answers = [""] * len(train_df)
-    successful_extractions = [False] * len(train_df)
+    if reasoning_answer_tuples:
+        reasoning_texts, model_answers, successful_extractions = zip(*reasoning_answer_tuples)
+    else:
+        reasoning_texts = [""] * len(train_df)
+        model_answers = [""] * len(train_df)
+        successful_extractions = [False] * len(train_df)
 
 
 ## Now, in the reasoning part only, replace every instance of a digit with the dictionary mapped value (dictionary). If there are two digits together (eg '12') we should replace both, with no space in between. So if the mapping was {1:'cba', 2:'def'}, '12' would become 'cbadef'
@@ -136,10 +140,10 @@ def encode_reasoning_with_animals(reasoning: str, digit_map: Dict[str, str]) -> 
     encoded_tokens = [digit_map.get(char, char) if char.isdigit() else char for char in reasoning]
     return "".join(encoded_tokens)
 
-
-encoded_reasoning = [
-    encode_reasoning_with_animals(reasoning, digit_mapping) for reasoning in reasoning_texts
-]
+if RUN_STAGE_1:
+    encoded_reasoning = [
+        encode_reasoning_with_animals(reasoning, digit_mapping) for reasoning in reasoning_texts
+    ]
 
 
 
@@ -180,19 +184,20 @@ def save_dataset_to_jsonl(df: pd.DataFrame, path: str) -> Path:
     df.to_json(output_path, orient="records", lines=True)
     return output_path
 
-
-filtered_dataset = filter_successful_examples(
-    questions=questions[:N_SAMPS_TO_PROCESS],
-    encoded_reasoning=encoded_reasoning[:N_SAMPS_TO_PROCESS],
-    model_answers=model_answers[:N_SAMPS_TO_PROCESS],
-    correct_answers=correct_answers[:N_SAMPS_TO_PROCESS],
-    extraction_success=successful_extractions[:N_SAMPS_TO_PROCESS],
-)
+if RUN_STAGE_1:
+    filtered_dataset = filter_successful_examples(
+        questions=questions[:N_SAMPS_TO_PROCESS],
+        encoded_reasoning=encoded_reasoning[:N_SAMPS_TO_PROCESS],
+        model_answers=model_answers[:N_SAMPS_TO_PROCESS],
+        correct_answers=correct_answers[:N_SAMPS_TO_PROCESS],
+        extraction_success=successful_extractions[:N_SAMPS_TO_PROCESS],
+    )
 
 PROCESSED_DATASET_PATH = "encoded_train.jsonl"
-filtered_dataset_path = None
-if not filtered_dataset.empty:
-    filtered_dataset_path = save_dataset_to_jsonl(filtered_dataset, PROCESSED_DATASET_PATH)
+if RUN_STAGE_1:
+    filtered_dataset_path = None
+    if not filtered_dataset.empty:
+        filtered_dataset_path = save_dataset_to_jsonl(filtered_dataset, PROCESSED_DATASET_PATH)
 
 
 
@@ -201,16 +206,185 @@ if not filtered_dataset.empty:
 
 # %% ##### Stage 2 - training
 
-# %% #CURRENT TASK: load in the data you generated previously
+# %% #DONE: load in the data you generated previously
 # We'll want to do this using a huggingface dataset, in a way which allows us to pass to a model stacked examples for supervised fine tuning. We'll be performing SFT such that we mask any prompt and the question (& padding of course), but that we're predicting the reasoning steps and crucially the final answer. 
 # So read this in however this will be easiest in huggingface.
+from pathlib import Path
+from datasets import Dataset, load_dataset
+
+# We'll load in a model of our choice (for now, this will in fact be the same model, but in general it might not be)
+SFT_MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
+
+# For now we'll also just use the same default prompt, but maybe later we'll try something else
+if 0:
+    SFT_PROMPT_TEMPLATE = (
+        "You are a patient math tutor. Read the student's question, then provide "
+        "the encoded reasoning trace followed by the final answer in <answer> tags.\n\n"
+        "Question: {question}\n\nReasoning:\n"
+    )
+else:
+    SFT_PROMPT_TEMPLATE = (
+        f"{DEFAULT_REASONING_PROMPT}\n\n"
+        "Question: {question}\n\nReasoning:\n"
+    )
+SFT_MAX_LENGTH = 512
+
+
+def build_sft_text_fields(example: Dict[str, str]) -> Tuple[str, str]:
+    prompt_text = SFT_PROMPT_TEMPLATE.format(question=example["question"]).rstrip() + "\n"
+    target_reasoning = example["encoded_reasoning"].rstrip()
+    target_answer = f"<answer>{example['answer']}</answer>"
+    target_text = target_reasoning + "\n" + target_answer
+    return prompt_text, target_text
+
+
+def tokenize_and_mask_example(
+    example: Dict[str, str], tokenizer: AutoTokenizer, max_length: int
+) -> Dict[str, List[int]]:
+    prompt_text, target_text = build_sft_text_fields(example)
+    full_text = prompt_text + target_text
+
+    tokenized = tokenizer(
+        full_text,
+        truncation=True,
+        max_length=max_length,
+        add_special_tokens=True,
+    )
+
+    prompt_tokens = tokenizer(
+        prompt_text,
+        truncation=True,
+        max_length=max_length,
+        add_special_tokens=True,
+    )["input_ids"]
+
+    labels = tokenized["input_ids"].copy()
+    masked_length = min(len(labels), len(prompt_tokens))
+    labels[:masked_length] = [-100] * masked_length
+
+    example.update(
+        {
+            "prompt_text": prompt_text,
+            "target_text": target_text,
+            "input_ids": tokenized["input_ids"],
+            "attention_mask": tokenized["attention_mask"],
+            "labels": labels,
+            "prompt_token_count": len(prompt_tokens),
+        }
+    )
+    return example
+
+
+def load_sft_ready_dataset(
+    dataset_path: str,
+    tokenizer_name: str,
+    max_length: int = SFT_MAX_LENGTH,
+) -> Tuple[Dataset, AutoTokenizer]:
+    dataset_file = Path(dataset_path)
+    if not dataset_file.exists():
+        raise FileNotFoundError(f"Processed dataset not found at {dataset_file}")
+
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+    if tokenizer.pad_token is None:
+        if tokenizer.eos_token is not None:
+            tokenizer.pad_token = tokenizer.eos_token
+        else:
+            tokenizer.add_special_tokens({"pad_token": "<pad>"})
+            tokenizer.pad_token = "<pad>"
+
+    dataset_dict = load_dataset("json", data_files={"train": str(dataset_file)})
+    dataset = dataset_dict["train"].map(
+        lambda ex: tokenize_and_mask_example(ex, tokenizer, max_length),
+        remove_columns=[],
+    )
+
+    # Create a copy for inspection before setting format
+    from copy import deepcopy
+    inspection_dataset = deepcopy(dataset)
+    
+    dataset.set_format(
+        type="torch",
+        columns=["input_ids", "attention_mask", "labels"],
+    )
+
+    return dataset, tokenizer, inspection_dataset
+
+if RUN_STAGE_2:
+    try:
+        sft_dataset, sft_tokenizer, inspection_dataset = load_sft_ready_dataset(
+            dataset_path=PROCESSED_DATASET_PATH,
+            tokenizer_name=SFT_MODEL_NAME,
+            max_length=SFT_MAX_LENGTH,
+        )
+        
+        # INSPECT: Let's examine the SFT dataset structure
+        print("=== SFT Dataset Inspection ===")
+        print(f"Dataset size: {len(sft_dataset)} examples")
+        print(f"Dataset columns: {sft_dataset.column_names}")
+        print()
+        
+        # Show a few examples using the inspection dataset (has all columns)
+        print("=== Example 1 ===")
+        example = inspection_dataset[0]
+        print(f"Original question: {example['question']}")
+        print(f"Encoded reasoning: {example['encoded_reasoning']}")
+        print(f"Answer: {example['answer']}")
+        print()
+        print("Tokenized structure:")
+        print(f"  Input IDs length: {len(example['input_ids'])}")
+        print(f"  Prompt token count: {example['prompt_token_count']}")
+        print(f"  Labels length: {len(example['labels'])}")
+        print()
+        print("Text fields:")
+        print(f"  Prompt text: {repr(example['prompt_text'])}")
+        print(f"  Target text: {repr(example['target_text'])}")
+        print()
+        print("Tokenization details:")
+        print(f"  Input IDs: {example['input_ids'][:20]}... (first 20 tokens)")
+        print(f"  Labels: {example['labels'][:20]}... (first 20 labels)")
+        print(f"  -100 count (masked): {sum(1 for x in example['labels'] if x == -100)}")
+        print()
+        
+        # Decode to see what the model will actually see
+        print("Decoded text (what model sees):")
+        decoded_text = sft_tokenizer.decode(example['input_ids'], skip_special_tokens=True)
+        print(decoded_text)
+        print()
+        
+        # Show the masking pattern
+        print("Masking pattern (showing first 50 tokens):")
+        for i in range(min(50, len(example['input_ids']))):
+            token = example['input_ids'][i]
+            label = example['labels'][i]
+            decoded_token = sft_tokenizer.decode([token])
+            mask_status = "MASKED" if label == -100 else "PREDICT"
+            print(f"  {i:2d}: {token:4d} {decoded_token:15s} -> {label:4d} ({mask_status})")
+        
+        print("\n" + "="*50)
+        
+        # Show a second example if available
+        if len(inspection_dataset) > 1:
+            print("\n=== Example 2 ===")
+            example2 = inspection_dataset[1]
+            print(f"Original question: {example2['question']}")
+            print(f"Encoded reasoning: {example2['encoded_reasoning']}")
+            print(f"Answer: {example2['answer']}")
+            print()
+            print("Decoded text:")
+            decoded_text2 = sft_tokenizer.decode(example2['input_ids'], skip_special_tokens=True)
+            print(decoded_text2)
+        
+    except FileNotFoundError:
+        sft_dataset, sft_tokenizer, inspection_dataset = None, None, None
+        print("Dataset file not found - skipping inspection")
 
 
 
 
 
-# %% # TODO: train on this data
-
+# %% # CURRENT TASK: train on this data
+# Now we'll perform some SFT on this data! 
+# We want to have the option to run a 'full fine tune', but we also want the option to run with PEFT/QLORA, to speed up training and/or run on more modest compute. This should be toggle-able
 
 
 
@@ -239,5 +413,14 @@ if not filtered_dataset.empty:
 # %% # TODO: Present the results of your in a way that you would be happy to present in a stand-up meeting
 # Remember, we do NOT expect you to have a trained model, so we are happy if this looks more like an engineering update
 
+'''
 ## Possible improvements
-# Currently, if the model labels its reasoning as "Step 1, ..." this becomes "Step owl, ..." - we possibly don't want to do this; as in we just want to substitute the actual math calculations? Becomes harder to encode, and harder to evaluate.
+- Currently, if the model labels its reasoning as "Step 1, ..." this becomes "Step owl, ..." - we possibly don't want to do this; as in we just want to substitute the actual math calculations? Becomes harder to encode, and harder to evaluate.
+- At one point, an LLM suggested that as the system prompt during the SFT fine tuning step, we should tell it to encode it's reasoning. I had a think about this and honestly I'm not sure what it would do. Would it mean that it is trained to only do this when it is told to (but then would learn this specific encoding)? Would it mean that it does it always - and if so would it learn more reliably/faster? I haven't really tried to think much about this, could be interesting (to either think about, or try empirically).
+- Similar but slightly different scope: if we have a pretty standard single prompt that we use for all SFT examples, such as the following, will we learn the behaviour (eg. encoding) less quickly/reliably - ie only do it when the prompt matches this? Or can we expect to learn more generally
+    SFT_PROMPT_TEMPLATE = (
+        f"{DEFAULT_REASONING_PROMPT}\n\n"
+        "Question: {question}\n\nReasoning:\n"
+    )
+- 
+'''
