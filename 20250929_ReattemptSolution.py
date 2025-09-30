@@ -2,7 +2,11 @@
 
 N_SAMPS_TO_PROCESS=16 # For testing; when running properly we should remove this and all references (I guess could also just make it -1)
 # %% # DONE: load in the arithmetic questions training set from train.csv
-from typing import Dict, Iterable, List, Tuple, Optional
+from dataclasses import dataclass, field
+import inspect
+import logging
+import math
+from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple
 
 import pandas as pd
 from datasets import Dataset, DatasetDict, load_dataset
@@ -24,7 +28,36 @@ correct_answers = train_df["answer"].tolist()
 
 # %% # DONE: generate reasoning traces for the training set
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer, DataCollatorWithPadding
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    DataCollatorWithPadding,
+    Trainer,
+    TrainingArguments,
+)
+
+try:  # Optional PEFT/QLoRA dependencies
+    from peft import (
+        LoraConfig,
+        TaskType,
+        get_peft_model,
+        prepare_model_for_kbit_training,
+    )
+except ImportError:  # pragma: no cover - environment without PEFT installed
+    LoraConfig = None  # type: ignore[assignment]
+    TaskType = None  # type: ignore[assignment]
+    get_peft_model = None  # type: ignore[assignment]
+    prepare_model_for_kbit_training = None  # type: ignore[assignment]
+
+try:
+    from transformers import BitsAndBytesConfig
+except ImportError:  # pragma: no cover - bitsandbytes not available
+    BitsAndBytesConfig = None  # type: ignore[misc]
+
+
+logger = logging.getLogger(__name__)
+if not logger.handlers:  # Avoid double configuration when re-imported
+    logging.basicConfig(level=logging.INFO)
 REASONING_GENERATION_MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
 
 DEFAULT_REASONING_PROMPT = (
@@ -324,16 +357,40 @@ def prepare_sft_datasets(
     return tokenized_splits
 
 
-def build_default_data_collator(tokenizer: AutoTokenizer) -> DataCollatorWithPadding:
-    """Return the standard padding collator configured for causal LM SFT."""
+class SFTDataCollator:
+    """Pad inputs with the tokenizer while padding labels with -100."""
 
-    return DataCollatorWithPadding(
-        tokenizer=tokenizer,
-        padding=True,
-        return_tensors="pt",
-        pad_to_multiple_of=None,
-        label_pad_token_id=-100,
-    )
+    def __init__(self, tokenizer: AutoTokenizer, label_pad_token_id: int = -100):
+        self.tokenizer = tokenizer
+        self.label_pad_token_id = label_pad_token_id
+        self.inner_collator = DataCollatorWithPadding(
+            tokenizer=tokenizer,
+            padding=True,
+            return_tensors="pt",
+        )
+
+    def __call__(self, features: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
+        labels = [feature["labels"] for feature in features]
+        max_label_length = max(len(label) for label in labels)
+        padded_labels = []
+        adjusted_features = []
+        for feature, label in zip(features, labels):
+            pad_length = max_label_length - len(label)
+            padded_label = label + [self.label_pad_token_id] * pad_length
+            padded_labels.append(padded_label)
+
+            feature_without_labels = {k: v for k, v in feature.items() if k != "labels"}
+            adjusted_features.append(feature_without_labels)
+
+        batch = self.inner_collator(adjusted_features)
+        batch["labels"] = torch.tensor(padded_labels, dtype=torch.long)
+        return batch
+
+
+def build_default_data_collator(tokenizer: AutoTokenizer) -> SFTDataCollator:
+    """Return the padding collator that masks labels correctly for SFT."""
+
+    return SFTDataCollator(tokenizer=tokenizer)
 
 datasets = prepare_sft_datasets(
     tokenizer = AutoTokenizer.from_pretrained(SFT_MODEL_NAME),
@@ -351,11 +408,342 @@ Again, we prefer to use the standard huggingface helpers for SFT training where 
 </CURRENT TASK>
 '''
 
+# ----- Training utilities -----
+TrainingStrategy = Literal["full", "lora", "qlora"]
 
 
+def _is_peft_available() -> bool:
+    return all(callable(obj) or obj is not None for obj in (LoraConfig, get_peft_model))
 
 
+_BITSANDBYTES_AVAILABLE: Optional[bool] = None
+_TRAINING_ARGUMENT_PARAMS: Optional[set] = None
 
+
+def _is_bitsandbytes_available() -> bool:
+    global _BITSANDBYTES_AVAILABLE
+    if _BITSANDBYTES_AVAILABLE is not None:
+        return _BITSANDBYTES_AVAILABLE
+
+    if BitsAndBytesConfig is None:
+        _BITSANDBYTES_AVAILABLE = False
+        return _BITSANDBYTES_AVAILABLE
+
+    try:  # pragma: no cover - runtime availability check
+        import bitsandbytes as _bnb  # noqa: F401
+
+        _BITSANDBYTES_AVAILABLE = True
+    except ImportError:
+        _BITSANDBYTES_AVAILABLE = False
+
+    return _BITSANDBYTES_AVAILABLE
+
+
+def select_primary_device(prefer_cuda: bool = True) -> torch.device:
+    if prefer_cuda and torch.cuda.is_available():
+        return torch.device("cuda")
+
+    if torch.backends.mps.is_available():  # type: ignore[attr-defined]
+        return torch.device("mps")
+
+    return torch.device("cpu")
+
+
+def _resolve_training_strategy(
+    requested: TrainingStrategy,
+    device: torch.device,
+) -> TrainingStrategy:
+    strategy = requested
+
+    if strategy in {"lora", "qlora"} and not _is_peft_available():
+        logger.warning(
+            "PEFT is not available; falling back to full fine-tuning. Install 'peft' to enable LoRA/QLoRA."
+        )
+        return "full"
+
+    if strategy == "qlora":
+        if device.type != "cuda":
+            logger.warning(
+                "QLoRA requested but CUDA is unavailable (detected device: %s). "
+                "Falling back to LoRA for compatibility.",
+                device.type,
+            )
+            return "lora"
+
+        if not _is_bitsandbytes_available():
+            logger.warning(
+                "QLoRA requested but bitsandbytes is not installed. Falling back to LoRA."
+            )
+            return "lora"
+
+    return strategy
+
+
+@dataclass
+class TrainingConfig:
+    """Configuration for supervised fine-tuning."""
+
+    model_name: str = SFT_MODEL_NAME
+    dataset_path: str = PROCESSED_DATASET_PATH
+    output_dir: str = "sft_model_latest"
+    strategy: TrainingStrategy = "lora"
+    prefer_cuda: bool = True
+    validation_ratio: float = 0.1
+    seed: int = 42
+    max_seq_length: Optional[int] = None
+    num_train_epochs: float = 3.0
+    learning_rate: float = 5e-5
+    train_batch_size: int = 1
+    eval_batch_size: Optional[int] = None
+    gradient_accumulation_steps: int = 8
+    warmup_ratio: float = 0.03
+    weight_decay: float = 0.0
+    logging_steps: int = 10
+    evaluation_strategy: Literal["no", "steps", "epoch"] = "epoch"
+    eval_steps: Optional[int] = None
+    save_strategy: Literal["no", "steps", "epoch"] = "epoch"
+    save_steps: Optional[int] = None
+    report_to: Optional[List[str]] = field(default_factory=list)
+    logging_dir: Optional[str] = None
+    fp16: bool = True
+    bf16: bool = False
+    gradient_checkpointing: bool = False
+    max_grad_norm: float = 1.0
+    resume_from_checkpoint: Optional[str] = None
+    torch_compile: bool = False
+
+    # LoRA/QLoRA specific parameters
+    lora_r: int = 16
+    lora_alpha: int = 32
+    lora_dropout: float = 0.05
+    lora_bias: str = "none"
+    lora_target_modules: Tuple[str, ...] = (
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
+        "gate_proj",
+        "up_proj",
+        "down_proj",
+    )
+    qlora_compute_dtype: torch.dtype = torch.float16
+    qlora_quant_type: str = "nf4"
+    qlora_use_double_quant: bool = True
+
+
+def _prepare_tokenizer_for_training(model_name: str) -> AutoTokenizer:
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    if tokenizer.pad_token is None:
+        if tokenizer.eos_token:
+            tokenizer.pad_token = tokenizer.eos_token
+        else:
+            tokenizer.add_special_tokens({"pad_token": "<pad>"})
+    tokenizer.padding_side = "right"
+    return tokenizer
+
+
+def _load_model_for_strategy(
+    config: TrainingConfig,
+    tokenizer: AutoTokenizer,
+    device: torch.device,
+    strategy: TrainingStrategy,
+) -> AutoModelForCausalLM:
+    model_kwargs: Dict[str, Any] = {}
+
+    if strategy == "qlora":
+        if BitsAndBytesConfig is None:
+            raise RuntimeError("BitsAndBytesConfig unavailable despite QLoRA strategy.")
+
+        quant_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_use_double_quant=config.qlora_use_double_quant,
+            bnb_4bit_quant_type=config.qlora_quant_type,
+            bnb_4bit_compute_dtype=config.qlora_compute_dtype,
+        )
+        model_kwargs["quantization_config"] = quant_config
+        model_kwargs["device_map"] = "auto"
+    else:
+        if device.type == "cuda":
+            model_kwargs["device_map"] = "auto"
+            model_kwargs["torch_dtype"] = torch.float16 if config.fp16 else torch.float32
+        elif device.type == "mps":
+            model_kwargs["torch_dtype"] = torch.float16
+        else:
+            model_kwargs["torch_dtype"] = torch.float32
+
+    model = AutoModelForCausalLM.from_pretrained(config.model_name, **model_kwargs)
+
+    if tokenizer.pad_token_id is not None and model.config.pad_token_id is None:
+        model.config.pad_token_id = tokenizer.pad_token_id
+
+    if strategy != "qlora" and model_kwargs.get("device_map") != "auto":
+        model.to(device)
+
+    if config.gradient_checkpointing:
+        model.gradient_checkpointing_enable()
+
+    if strategy in {"lora", "qlora"}:
+        if not _is_peft_available():
+            raise RuntimeError("PEFT must be installed to run LoRA/QLoRA strategies.")
+
+        task_type = TaskType.CAUSAL_LM if TaskType is not None else "CAUSAL_LM"
+        lora_config = LoraConfig(
+            r=config.lora_r,
+            lora_alpha=config.lora_alpha,
+            lora_dropout=config.lora_dropout,
+            bias=config.lora_bias,
+            target_modules=list(config.lora_target_modules) if config.lora_target_modules else None,
+            task_type=task_type,
+        )
+
+        if strategy == "qlora" and prepare_model_for_kbit_training is not None:
+            model = prepare_model_for_kbit_training(model)
+
+        model = get_peft_model(model, lora_config)
+        try:
+            model.print_trainable_parameters()
+        except AttributeError:
+            pass
+
+    if tokenizer.pad_token_id is not None and len(tokenizer) > model.get_input_embeddings().weight.shape[0]:
+        model.resize_token_embeddings(len(tokenizer))
+
+    return model
+
+
+def _training_arguments_supported_params() -> set:
+    global _TRAINING_ARGUMENT_PARAMS
+    if _TRAINING_ARGUMENT_PARAMS is not None:
+        return _TRAINING_ARGUMENT_PARAMS
+
+    try:
+        params = inspect.signature(TrainingArguments.__init__).parameters
+        _TRAINING_ARGUMENT_PARAMS = set(params.keys())
+    except (ValueError, TypeError):  # pragma: no cover - introspection failure fallback
+        _TRAINING_ARGUMENT_PARAMS = set()
+
+    return _TRAINING_ARGUMENT_PARAMS
+
+
+def _build_training_arguments(
+    config: TrainingConfig,
+    device: torch.device,
+) -> Any:
+    per_device_eval_bs = config.eval_batch_size or config.train_batch_size
+
+    fp16 = config.fp16 and device.type == "cuda"
+    bf16 = config.bf16 and device.type == "cuda"
+
+    raw_kwargs = {
+        "output_dir": config.output_dir,
+        "num_train_epochs": config.num_train_epochs,
+        "learning_rate": config.learning_rate,
+        "per_device_train_batch_size": config.train_batch_size,
+        "per_device_eval_batch_size": per_device_eval_bs,
+        "gradient_accumulation_steps": config.gradient_accumulation_steps,
+        "warmup_ratio": config.warmup_ratio,
+        "weight_decay": config.weight_decay,
+        "logging_steps": config.logging_steps,
+        "evaluation_strategy": config.evaluation_strategy,
+        "eval_steps": config.eval_steps,
+        "save_strategy": config.save_strategy,
+        "save_steps": config.save_steps,
+        "save_total_limit": 1,
+        "report_to": config.report_to or None,
+        "fp16": fp16,
+        "bf16": bf16,
+        "max_grad_norm": config.max_grad_norm,
+        "seed": config.seed,
+        "gradient_checkpointing": config.gradient_checkpointing,
+        "logging_dir": config.logging_dir,
+        "dataloader_pin_memory": device.type == "cuda",
+        "torch_compile": config.torch_compile,
+        "remove_unused_columns": False,
+    }
+
+    supported_params = _training_arguments_supported_params()
+    filtered_kwargs = {k: v for k, v in raw_kwargs.items() if k in supported_params}
+
+    extra_kwargs = {k: v for k, v in raw_kwargs.items() if k not in filtered_kwargs}
+    if extra_kwargs:
+        logger.debug("Omitted unsupported TrainingArguments keys: %s", sorted(extra_kwargs))
+
+    return TrainingArguments(**filtered_kwargs)
+
+
+def _compute_metrics(eval_loss: Optional[float]) -> Dict[str, float]:
+    if eval_loss is None:
+        return {}
+
+    try:
+        perplexity = math.exp(eval_loss)
+    except OverflowError:
+        perplexity = float("inf")
+
+    return {"eval_loss": eval_loss, "perplexity": perplexity}
+
+
+def train_sft_model(config: TrainingConfig) -> Dict[str, Any]:
+    """Run supervised fine-tuning according to the provided configuration."""
+
+    device = select_primary_device(prefer_cuda=config.prefer_cuda)
+    strategy = _resolve_training_strategy(config.strategy, device)
+    logger.info("Using device=%s, strategy=%s", device, strategy)
+
+    tokenizer = _prepare_tokenizer_for_training(config.model_name)
+
+    datasets = prepare_sft_datasets(
+        tokenizer=tokenizer,
+        dataset_path=config.dataset_path,
+        validation_ratio=config.validation_ratio,
+        seed=config.seed,
+        max_length=config.max_seq_length,
+    )
+
+    data_collator = build_default_data_collator(tokenizer)
+
+    model = _load_model_for_strategy(config, tokenizer, device, strategy)
+
+    training_args = _build_training_arguments(config, device)
+
+    trainer = Trainer(
+        model=model,
+        args=training_args,
+        train_dataset=datasets["train"],
+        eval_dataset=datasets["validation"],
+        tokenizer=tokenizer,
+        data_collator=data_collator,
+    )
+
+    train_result = trainer.train(resume_from_checkpoint=config.resume_from_checkpoint)
+    trainer.save_model(config.output_dir)
+
+    metrics = trainer.evaluate()
+    trainer.log_metrics("eval", metrics)
+    trainer.save_metrics("eval", metrics)
+
+    derived_metrics = _compute_metrics(metrics.get("eval_loss"))
+    metrics.update(derived_metrics)
+    trainer.save_state()
+
+    return {
+        "device": device.type,
+        "strategy": strategy,
+        "train_metrics": train_result.metrics,
+        "eval_metrics": metrics,
+        "output_dir": config.output_dir,
+    }
+
+_preview_tokenizer = _prepare_tokenizer_for_training(SFT_MODEL_NAME)
+datasets = prepare_sft_datasets(
+    tokenizer=_preview_tokenizer,
+)
+data_collator = build_default_data_collator(
+    tokenizer=_preview_tokenizer
+)
+
+
+train_sft_model(TrainingConfig())
 
 
 
