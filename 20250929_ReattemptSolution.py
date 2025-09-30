@@ -1,7 +1,7 @@
 # %% ##### Stage 1 - data generation
 N_SAMPS_TO_PROCESS=256 # For testing; when running properly we should remove this and all references (I guess could also just make it -1)
-RUN_STAGE_1 = True
-RUN_STAGE_2 = True
+RUN_STAGE_1 = False
+RUN_STAGE_2 = False
 RUN_STAGE_3 = True
 # %% # DONE: load in the arithmetic questions training set from train.csv
 from typing import Dict, Iterable, List, Tuple
@@ -214,7 +214,10 @@ if RUN_STAGE_1:
 # So read this in however this will be easiest in huggingface.
 
 from datasets import load_dataset
+from datasets import DatasetDict
+
 sft_dataset = load_dataset("json", data_files=PROCESSED_DATASET_PATH)
+SFT_MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
 def preprocess_function(example):
     return {
         "prompt": f"{DEFAULT_REASONING_PROMPT}\n\nQuestion: {example['question']}\n\nReasoning:\n",
@@ -226,33 +229,129 @@ print('--------------------------------')
 sft_dataset = sft_dataset.map(preprocess_function, remove_columns=["question", "encoded_reasoning", "answer"])
 print(next(iter(sft_dataset["train"])))
 
-if 0: # This is old now, this was for an old preprocessing function given by claude https://claude.ai/share/d5161297-853d-4637-b867-bde04a04c6df
-    # Find out how long the sequences are
-    tokenizer = AutoTokenizer.from_pretrained(SFT_MODEL_NAME)
-    lengths = []
-    for example in sft_dataset["train"]:
-        tokens = tokenizer(example["text"], return_tensors="pt")
-        lengths.append(tokens["input_ids"].shape[1])
-    max_length = max(lengths)
-    np.histogram(lengths)
+if 0:
+    if 0: # This is old now, this was for an old preprocessing function given by claude https://claude.ai/share/d5161297-853d-4637-b867-bde04a04c6df
+        # Find out how long the sequences are
+        tokenizer = AutoTokenizer.from_pretrained(SFT_MODEL_NAME)
+        lengths = []
+        for example in sft_dataset["train"]:
+            tokens = tokenizer(example["text"], return_tensors="pt")
+            lengths.append(tokens["input_ids"].shape[1])
+        max_length = max(lengths)
+        np.histogram(lengths)
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(SFT_MODEL_NAME)
+        # Analyze your dataset
+        lengths = []
+        for example in sft_dataset["train"]:
+            full_text = example["prompt"] + example["completion"]
+            tokens = tokenizer(full_text, return_tensors="pt")
+            lengths.append(tokens["input_ids"].shape[1])
+        lengths = np.array(lengths)
+        max_length = max(lengths)
+        np.histogram(lengths)
 else:
-    tokenizer = AutoTokenizer.from_pretrained(SFT_MODEL_NAME)
-    # Analyze your dataset
-    lengths = []
-    for example in sft_dataset["train"]:
-        full_text = example["prompt"] + example["completion"]
-        tokens = tokenizer(full_text, return_tensors="pt")
-        lengths.append(tokens["input_ids"].shape[1])
-    lengths = np.array(lengths)
-    max_length = max(lengths)
-    np.histogram(lengths)
+    max_length = 320
+
+# Split the dataset (90/10 split)
+split_dataset = sft_dataset["train"].train_test_split(test_size=0.1, seed=42)
+
+# Create a DatasetDict with train and eval
+sft_dataset_split = DatasetDict({
+    "train": split_dataset["train"],  # ~227 samples
+    "eval": split_dataset["test"],    # ~25 samples
+})
+
+print(f"Train samples: {len(sft_dataset_split['train'])}")
+print(f"Eval samples: {len(sft_dataset_split['eval'])}")
+
 
 # %% # CURRENT TASK: train on this data
-
 from peft import LoraConfig
 from trl import SFTTrainer, SFTConfig
-SFT_MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
+import os
+import wandb
+import pandas as pd
+from transformers.integrations import WandbCallback
+
 MAX_SEQ_LENGTH = max_length+5 # Adjust according to the above
+if RUN_STAGE_2:
+    os.environ["WANDB_PROJECT"] = "arithmetic-reasoning-sft"  # Your project name
+    os.environ["WANDB_LOG_MODEL"] = "checkpoint"  # Log model checkpoints as artifacts
+class ArithmeticInferenceCallback(WandbCallback):
+    """Custom callback to log model inference samples during training.
+    
+    This callback generates predictions on sample questions each epoch
+    and logs them to a W&B Table for easy visualization.
+    """
+    
+    def __init__(self, trainer, tokenizer, sample_questions, num_samples=10, freq=1):
+        """
+        Args:
+            trainer: The SFTTrainer instance
+            tokenizer: The tokenizer for the model
+            sample_questions: List of questions to test on (from your dataset)
+            num_samples: Number of samples to generate predictions for
+            freq: How often to log (in epochs). 1 = every epoch
+        """
+        super().__init__()
+        self.trainer = trainer
+        self.tokenizer = tokenizer
+        self.sample_questions = sample_questions[:num_samples]
+        self.freq = freq
+        
+    def on_evaluate(self, args, state, control, **kwargs):
+        """Called after each evaluation (typically end of epoch)."""
+        super().on_evaluate(args, state, control, **kwargs)
+        
+        # Only log every `freq` epochs
+        if state.epoch % self.freq == 0:
+            self._log_inference_samples(state.epoch)
+    
+    def _log_inference_samples(self, epoch):
+        """Generate predictions and log to W&B Table."""
+        predictions = []
+        
+        # Put model in eval mode
+        self.trainer.model.eval()
+        
+        for question in self.sample_questions:
+            # Format the prompt
+            prompt = f"{DEFAULT_REASONING_PROMPT}\n\nQuestion: {question}\n\nReasoning:\n"
+            
+            # Tokenize
+            inputs = self.tokenizer(prompt, return_tensors="pt").to(self.trainer.model.device)
+            
+            # Generate
+            with torch.no_grad():
+                outputs = self.trainer.model.generate(
+                    **inputs,
+                    max_new_tokens=256,
+                    temperature=0.7,
+                    do_sample=True,
+                    pad_token_id=self.tokenizer.pad_token_id,
+                )
+            
+            # Decode (only the generated part, not the prompt)
+            generated_text = self.tokenizer.decode(
+                outputs[0][inputs['input_ids'].shape[1]:], 
+                skip_special_tokens=True
+            )
+            
+            predictions.append({
+                "question": question,
+                "model_output": generated_text,
+                "epoch": epoch
+            })
+        
+        # Create a W&B Table and log it
+        predictions_df = pd.DataFrame(predictions)
+        predictions_table = self._wandb.Table(dataframe=predictions_df)
+        self._wandb.log({f"inference_samples_epoch_{int(epoch)}": predictions_table})
+        
+        # Put model back in train mode
+        self.trainer.model.train()
+
 if RUN_STAGE_2:
     # Optimized LoRA configuration for Qwen 1.5B
     peft_config = LoraConfig(
@@ -271,6 +370,10 @@ if RUN_STAGE_2:
         # Training schedule
         num_train_epochs=5,  # With small dataset, more epochs beneficial
         
+        # W&B logging - THIS IS THE KEY LINE
+        report_to="wandb",  # Enable W&B logging
+        run_name="qwen-arithmetic-sft-v1",  # Name your run (optional but recommended)
+        
         # Batch configuration for M1 memory constraints
         per_device_train_batch_size=2,  # Conservative for M1
         gradient_accumulation_steps=4,  # Effective batch = 8
@@ -278,7 +381,7 @@ if RUN_STAGE_2:
         # Sequence handling
         max_length=MAX_SEQ_LENGTH,  # Maximum sequence length (adjust based on your data)
         packing=False,  # Pack multiple sequences for efficiency
-        packing_strategy="bfd",  # Best-fit decreasing (default)
+        # packing_strategy="bfd",  # Best-fit decreasing (default)
         
         # Completion-only loss (trains only on the completion part)
         completion_only_loss=True,  # Only compute loss on completion
@@ -303,21 +406,41 @@ if RUN_STAGE_2:
         save_total_limit=2,
         
         # Evaluation (optional - consider splitting your 256 samples)
-        # eval_strategy="epoch",
+        eval_strategy="epoch",
         # eval_packing=True,  # Use packing for eval too
         
         # Other
         seed=42,
         dataloader_num_workers=0,  # MPS can have issues with multiprocessing
         remove_unused_columns=True,  # Default is fine for standard datasets
+        push_to_hub=False,
     )
 
+    # Initialize the trainer
     trainer = SFTTrainer(
         model=SFT_MODEL_NAME,
-        train_dataset=sft_dataset["train"],
+        train_dataset=sft_dataset_split["train"],
+        eval_dataset=sft_dataset_split["eval"],
         peft_config=peft_config,
         args=training_args,
     )
+    
+    # Add the custom inference callback
+    # Get sample questions from your original dataset
+    sample_questions_for_inference = questions[:20]  # Use first 20 questions as test samples
+
+    inference_callback = ArithmeticInferenceCallback(
+        trainer=trainer,
+        tokenizer=trainer.processing_class,  # SFTTrainer stores tokenizer here
+        sample_questions=sample_questions_for_inference,
+        num_samples=10,  # Log 10 sample inferences per epoch
+        freq=1,  # Log every epoch
+    )
+
+    # Add the callback to the trainer
+    trainer.add_callback(inference_callback)
+
+    # Train the model
     trainer.train()
 
 
@@ -386,7 +509,8 @@ if RUN_STAGE_3:
     test_questions = test_questions[:4]
 
     # Read in the model
-    MODEL_PATH = "trainer_output/checkpoint-3"
+    # MODEL_PATH = "trainer_output/checkpoint-3"
+    MODEL_PATH = "sft_output/checkpoint-54"
     # model = AutoModelForCausalLM.from_pretrained(MODEL_PATH)
     # tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
 
