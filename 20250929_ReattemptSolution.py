@@ -147,6 +147,7 @@ encoded_reasoning = [
 # %% # DONE: save the data
 # This should be in a format which will be readable by huggingface as a dataset. We will save the question, encoded_reasoning trace, correct answer. We will save *only* examples where the answer was extracted successfully and where the extracted answer matches the correct answer.
 from pathlib import Path
+PROCESSED_DATASET_PATH = "encoded_train.jsonl"
 
 def filter_successful_examples(
     questions: List[str],
@@ -189,7 +190,7 @@ filtered_dataset = filter_successful_examples(
     extraction_success=successful_extractions[:N_SAMPS_TO_PROCESS],
 )
 
-PROCESSED_DATASET_PATH = "encoded_train.jsonl"
+
 filtered_dataset_path = None
 if not filtered_dataset.empty:
     filtered_dataset_path = save_dataset_to_jsonl(filtered_dataset, PROCESSED_DATASET_PATH)
@@ -201,16 +202,49 @@ if not filtered_dataset.empty:
 
 # %% ##### Stage 2 - training
 
-# %% #CURRENT TASK: load in the data you generated previously
+# %% #DONE: load in the data you generated previously
 # We'll want to do this using a huggingface dataset, in a way which allows us to pass to a model stacked examples for supervised fine tuning. We'll be performing SFT such that we mask any prompt and the question (& padding of course), but that we're predicting the reasoning steps and crucially the final answer. 
 # So read this in however this will be easiest in huggingface.
+from datasets import load_dataset
+sft_dataset = load_dataset("json", data_files=PROCESSED_DATASET_PATH)
+def preprocess_function(example):
+    return {
+        "prompt": (
+            f"{DEFAULT_REASONING_PROMPT}\n\nQuestion: {example['question']},"
+            "\n\nReasoning:\n"
+        ),
+        "completion": (
+            f"{example['encoded_reasoning']} <answer>{example['answer']}</answer>"
+        ),
+    }
+print(next(iter(sft_dataset["train"])))
+print('--------------------------------')
+sft_dataset = sft_dataset.map(preprocess_function, remove_columns=["question", "encoded_reasoning", "answer"])
+print(next(iter(sft_dataset["train"])))
 
 
+# %% # CURRENT TASK: train on this data
+from peft import LoraConfig
+from trl import SFTTrainer, SFTConfig
+SFT_MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
+training_args = SFTConfig(
+    packing=True,
+    completion_only_loss=True,
+    learning_rate=1e-4, # Higher learning rate when using PEFT since only learning new parameters
+    )
 
-
-
-# %% # TODO: train on this data
-
+trainer = SFTTrainer(
+    model=SFT_MODEL_NAME,
+    train_dataset=sft_dataset["train"],
+    peft_config=LoraConfig(
+        # r=8,
+        # lora_alpha=32,
+        # lora_dropout=0.05,
+        # lora_bias="none",
+    ),
+    args=training_args,
+)
+trainer.train()
 
 
 
