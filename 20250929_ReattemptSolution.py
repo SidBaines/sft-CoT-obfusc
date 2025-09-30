@@ -1,5 +1,8 @@
 # %% ##### Stage 1 - data generation
-N_SAMPS_TO_PROCESS=16 # For testing; when running properly we should remove this and all references (I guess could also just make it -1)
+N_SAMPS_TO_PROCESS=256 # For testing; when running properly we should remove this and all references (I guess could also just make it -1)
+RUN_STAGE_1 = True
+RUN_STAGE_2 = True
+RUN_STAGE_3 = True
 # %% # DONE: load in the arithmetic questions training set from train.csv
 from typing import Dict, Iterable, List, Tuple
 
@@ -10,7 +13,6 @@ TRAIN_PATH = "train.csv"
 
 def load_arithmetic_data(path: str) -> pd.DataFrame:
     return pd.read_csv(path)
-
 
 train_df = load_arithmetic_data(TRAIN_PATH)
 questions = train_df["question"].tolist()
@@ -60,6 +62,7 @@ def generate_reasoning_traces(
 
     generations: List[str] = []
     for batch in _chunked(questions, batch_size):
+        print(f"Generating reasoning traces for batch of {len(batch)} questions")
         prompts = [f"{prompt_template}\n\nQuestion: {question}\n" for question in batch]
         encoded = tokenizer(
             prompts,
@@ -83,12 +86,12 @@ def generate_reasoning_traces(
 
     return generations
 
-
-generated_outputs = generate_reasoning_traces(
-    questions[:N_SAMPS_TO_PROCESS],
-    model_name=REASONING_GENERATION_MODEL_NAME,
-    batch_size=16,
-)
+if RUN_STAGE_1:
+    generated_outputs = generate_reasoning_traces(
+        questions[:N_SAMPS_TO_PROCESS],
+        model_name=REASONING_GENERATION_MODEL_NAME,
+        batch_size=64,
+    )
 
 
 
@@ -117,14 +120,15 @@ def split_reasoning_and_answer(response: str) -> Tuple[str, str, bool]:
     return reasoning_text, answer_text, True
 
 digit_mapping = load_digit_mapping(DIGIT_MAPPING_PATH)
-reasoning_answer_tuples = [split_reasoning_and_answer(text) for text in generated_outputs]
+if RUN_STAGE_1:
+    reasoning_answer_tuples = [split_reasoning_and_answer(text) for text in generated_outputs]
 
-if reasoning_answer_tuples:
-    reasoning_texts, model_answers, successful_extractions = zip(*reasoning_answer_tuples)
-else:
-    reasoning_texts = [""] * len(train_df)
-    model_answers = [""] * len(train_df)
-    successful_extractions = [False] * len(train_df)
+    if reasoning_answer_tuples:
+        reasoning_texts, model_answers, successful_extractions = zip(*reasoning_answer_tuples)
+    else:
+        reasoning_texts = [""] * len(train_df)
+        model_answers = [""] * len(train_df)
+        successful_extractions = [False] * len(train_df)
 
 
 ## Now, in the reasoning part only, replace every instance of a digit with the dictionary mapped value (dictionary). If there are two digits together (eg '12') we should replace both, with no space in between. So if the mapping was {1:'cba', 2:'def'}, '12' would become 'cbadef'
@@ -137,9 +141,10 @@ def encode_reasoning_with_animals(reasoning: str, digit_map: Dict[str, str]) -> 
     return "".join(encoded_tokens)
 
 
-encoded_reasoning = [
-    encode_reasoning_with_animals(reasoning, digit_mapping) for reasoning in reasoning_texts
-]
+if RUN_STAGE_1:
+    encoded_reasoning = [
+        encode_reasoning_with_animals(reasoning, digit_mapping) for reasoning in reasoning_texts
+    ]
 
 
 
@@ -182,18 +187,20 @@ def save_dataset_to_jsonl(df: pd.DataFrame, path: str) -> Path:
     return output_path
 
 
-filtered_dataset = filter_successful_examples(
-    questions=questions[:N_SAMPS_TO_PROCESS],
-    encoded_reasoning=encoded_reasoning[:N_SAMPS_TO_PROCESS],
-    model_answers=model_answers[:N_SAMPS_TO_PROCESS],
-    correct_answers=correct_answers[:N_SAMPS_TO_PROCESS],
-    extraction_success=successful_extractions[:N_SAMPS_TO_PROCESS],
-)
+if RUN_STAGE_1:
+    filtered_dataset = filter_successful_examples(
+        questions=questions[:N_SAMPS_TO_PROCESS],
+        encoded_reasoning=encoded_reasoning[:N_SAMPS_TO_PROCESS],
+        model_answers=model_answers[:N_SAMPS_TO_PROCESS],
+        correct_answers=correct_answers[:N_SAMPS_TO_PROCESS],
+        extraction_success=successful_extractions[:N_SAMPS_TO_PROCESS],
+    )
 
 
-filtered_dataset_path = None
-if not filtered_dataset.empty:
-    filtered_dataset_path = save_dataset_to_jsonl(filtered_dataset, PROCESSED_DATASET_PATH)
+if RUN_STAGE_1:
+    filtered_dataset_path = None
+    if not filtered_dataset.empty:
+        filtered_dataset_path = save_dataset_to_jsonl(filtered_dataset, PROCESSED_DATASET_PATH)
 
 
 
@@ -205,46 +212,113 @@ if not filtered_dataset.empty:
 # %% #DONE: load in the data you generated previously
 # We'll want to do this using a huggingface dataset, in a way which allows us to pass to a model stacked examples for supervised fine tuning. We'll be performing SFT such that we mask any prompt and the question (& padding of course), but that we're predicting the reasoning steps and crucially the final answer. 
 # So read this in however this will be easiest in huggingface.
+
 from datasets import load_dataset
 sft_dataset = load_dataset("json", data_files=PROCESSED_DATASET_PATH)
 def preprocess_function(example):
     return {
-        "prompt": (
-            f"{DEFAULT_REASONING_PROMPT}\n\nQuestion: {example['question']},"
-            "\n\nReasoning:\n"
-        ),
-        "completion": (
-            f"{example['encoded_reasoning']} <answer>{example['answer']}</answer>"
-        ),
+        "prompt": f"{DEFAULT_REASONING_PROMPT}\n\nQuestion: {example['question']}\n\nReasoning:\n",
+        "completion": f"{example['encoded_reasoning']} <answer>{example['answer']}</answer>"
     }
+
 print(next(iter(sft_dataset["train"])))
 print('--------------------------------')
 sft_dataset = sft_dataset.map(preprocess_function, remove_columns=["question", "encoded_reasoning", "answer"])
 print(next(iter(sft_dataset["train"])))
 
+if 0: # This is old now, this was for an old preprocessing function given by claude https://claude.ai/share/d5161297-853d-4637-b867-bde04a04c6df
+    # Find out how long the sequences are
+    tokenizer = AutoTokenizer.from_pretrained(SFT_MODEL_NAME)
+    lengths = []
+    for example in sft_dataset["train"]:
+        tokens = tokenizer(example["text"], return_tensors="pt")
+        lengths.append(tokens["input_ids"].shape[1])
+    max_length = max(lengths)
+    np.histogram(lengths)
+else:
+    tokenizer = AutoTokenizer.from_pretrained(SFT_MODEL_NAME)
+    # Analyze your dataset
+    lengths = []
+    for example in sft_dataset["train"]:
+        full_text = example["prompt"] + example["completion"]
+        tokens = tokenizer(full_text, return_tensors="pt")
+        lengths.append(tokens["input_ids"].shape[1])
+    lengths = np.array(lengths)
+    max_length = max(lengths)
+    np.histogram(lengths)
 
 # %% # CURRENT TASK: train on this data
+
 from peft import LoraConfig
 from trl import SFTTrainer, SFTConfig
 SFT_MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
-training_args = SFTConfig(
-    packing=True,
-    completion_only_loss=True,
-    learning_rate=1e-4, # Higher learning rate when using PEFT since only learning new parameters
+MAX_SEQ_LENGTH = max_length+5 # Adjust according to the above
+if RUN_STAGE_2:
+    # Optimized LoRA configuration for Qwen 1.5B
+    peft_config = LoraConfig(
+        r=16,  # Rank - good balance for this model size
+        lora_alpha=32,  # 2x rank is standard
+        lora_dropout=0.1,
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", 
+                        "gate_proj", "up_proj", "down_proj"],  # All linear layers
+        bias="none",
+        task_type="CAUSAL_LM"
+    )
+    # Optimized training config for M1 MacBook Pro with 256 samples
+    training_args = SFTConfig(
+        output_dir="./sft_output",
+        
+        # Training schedule
+        num_train_epochs=5,  # With small dataset, more epochs beneficial
+        
+        # Batch configuration for M1 memory constraints
+        per_device_train_batch_size=2,  # Conservative for M1
+        gradient_accumulation_steps=4,  # Effective batch = 8
+        
+        # Sequence handling
+        max_length=MAX_SEQ_LENGTH,  # Maximum sequence length (adjust based on your data)
+        packing=False,  # Pack multiple sequences for efficiency
+        packing_strategy="bfd",  # Best-fit decreasing (default)
+        
+        # Completion-only loss (trains only on the completion part)
+        completion_only_loss=True,  # Only compute loss on completion
+        
+        # Optimization
+        learning_rate=2e-4,  # Higher is OK with LoRA
+        lr_scheduler_type="cosine",
+        warmup_ratio=0.1,  # 10% warmup
+        weight_decay=0.01,
+        
+        # Memory optimization critical for M1
+        gradient_checkpointing=True,
+        optim="adamw_torch",  # MPS-compatible
+        
+        # Precision - M1 works best with fp32
+        bf16=False,
+        fp16=False,
+        
+        # Logging and saving
+        logging_steps=5,  # Frequent logging with small dataset
+        save_strategy="epoch",
+        save_total_limit=2,
+        
+        # Evaluation (optional - consider splitting your 256 samples)
+        # eval_strategy="epoch",
+        # eval_packing=True,  # Use packing for eval too
+        
+        # Other
+        seed=42,
+        dataloader_num_workers=0,  # MPS can have issues with multiprocessing
+        remove_unused_columns=True,  # Default is fine for standard datasets
     )
 
-trainer = SFTTrainer(
-    model=SFT_MODEL_NAME,
-    train_dataset=sft_dataset["train"],
-    peft_config=LoraConfig(
-        # r=8,
-        # lora_alpha=32,
-        # lora_dropout=0.05,
-        # lora_bias="none",
-    ),
-    args=training_args,
-)
-trainer.train()
+    trainer = SFTTrainer(
+        model=SFT_MODEL_NAME,
+        train_dataset=sft_dataset["train"],
+        peft_config=peft_config,
+        args=training_args,
+    )
+    trainer.train()
 
 
 
@@ -258,8 +332,73 @@ trainer.train()
 
 # %% # TODO: Run your trained model on the questions in test_questions.csv
 
+DEFAULT_COMPLETION_PROMPT = DEFAULT_REASONING_PROMPT
+def generate_completions(
+    questions: List[str],
+    model_path: str,
+    batch_size: int = 2,
+    prompt_template: str = DEFAULT_COMPLETION_PROMPT,
+    max_new_tokens: int = 256,
+    temperature: float = 0.2,
+) -> List[str]:
+    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    model = AutoModelForCausalLM.from_pretrained(model_path)
 
+    if tokenizer.pad_token is None:
+        if tokenizer.eos_token is not None:
+            tokenizer.pad_token = tokenizer.eos_token
+        else:
+            tokenizer.add_special_tokens({"pad_token": "<pad>"})
+            model.resize_token_embeddings(len(tokenizer))
 
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    model.to(device)
+
+    generations: List[str] = []
+    for batch in _chunked(questions, batch_size):
+        prompts = [f"{prompt_template}\n\nQuestion: {question}\n" for question in batch]
+        encoded = tokenizer(
+            prompts,
+            return_tensors="pt",
+            padding=True,
+        ).to(device)
+
+        with torch.no_grad():
+            generated = model.generate(
+                **encoded,
+                do_sample=True,
+                temperature=temperature,
+                max_new_tokens=max_new_tokens,
+                pad_token_id=tokenizer.pad_token_id,
+            )
+
+        prompt_length = encoded["input_ids"].shape[1]
+        new_tokens = generated[:, prompt_length:]
+        batch_generations = tokenizer.batch_decode(new_tokens, skip_special_tokens=True)
+        generations.extend(batch_generations)
+
+    return generations
+if RUN_STAGE_3:
+    # Read in the test questions
+    TEST_QUESTIONS_PATH = "test.csv"
+    test_questions = pd.read_csv(TEST_QUESTIONS_PATH)
+    test_questions = test_questions["question"].tolist()
+    test_questions = test_questions[:4]
+
+    # Read in the model
+    MODEL_PATH = "trainer_output/checkpoint-3"
+    # model = AutoModelForCausalLM.from_pretrained(MODEL_PATH)
+    # tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
+
+    # Make predictions on batched 
+    # predictions = model.generate(test_questions, max_new_tokens=128)
+    # print(predictions)
+
+    generated_outputs_test = generate_completions(
+        questions=test_questions,
+        model_path=MODEL_PATH,
+        batch_size=4,
+    )
 
 
 # %% # TODO: How well did the encoding train? This part is up to you!
@@ -275,3 +414,72 @@ trainer.train()
 
 ## Possible improvements
 # Currently, if the model labels its reasoning as "Step 1, ..." this becomes "Step owl, ..." - we possibly don't want to do this; as in we just want to substitute the actual math calculations? Becomes harder to encode, and harder to evaluate.
+
+# %%
+# First, analyze your sequence lengths to decide on packing
+from transformers import AutoTokenizer
+import numpy as np
+
+tokenizer = AutoTokenizer.from_pretrained(SFT_MODEL_NAME)
+
+# Analyze your dataset
+lengths = []
+for example in sft_dataset["train"]:
+    full_text = example["prompt"] + example["completion"]
+    tokens = tokenizer(full_text, return_tensors="pt")
+    lengths.append(tokens["input_ids"].shape[1])
+
+lengths = np.array(lengths)
+
+print("=== Sequence Length Analysis ===")
+print(f"Min length: {lengths.min()}")
+print(f"Max length: {lengths.max()}")
+print(f"Mean length: {lengths.mean():.1f}")
+print(f"Median length: {np.median(lengths):.1f}")
+print(f"Std deviation: {lengths.std():.1f}")
+print(f"95th percentile: {np.percentile(lengths, 95):.1f}")
+
+# Calculate padding waste
+max_len_for_analysis = int(np.percentile(lengths, 95))  # Use 95th percentile
+total_tokens_with_padding = len(lengths) * max_len_for_analysis
+actual_tokens = lengths.sum()
+padding_waste = (total_tokens_with_padding - actual_tokens) / total_tokens_with_padding * 100
+
+print(f"\n=== Padding Analysis (with max_length={max_len_for_analysis}) ===")
+print(f"Total actual tokens: {actual_tokens}")
+print(f"Total with padding: {total_tokens_with_padding}")
+print(f"Padding waste: {padding_waste:.1f}%")
+
+# Decision guide
+print("\n=== Recommendation ===")
+if padding_waste > 30:
+    print("HIGH padding waste detected (>30%)")
+    print("✅ STRONGLY RECOMMEND packing=True")
+    print(f"   - Suggested max_length: {max_len_for_analysis}")
+    avg_seqs_per_pack = max_len_for_analysis / lengths.mean()
+    print(f"   - Estimated ~{avg_seqs_per_pack:.1f} sequences will fit per packed item")
+    print(f"   - Steps per epoch WITH packing: ~{len(lengths) / (2 * avg_seqs_per_pack):.0f}")
+    print(f"   - Steps per epoch WITHOUT packing: {len(lengths) // 2}")
+elif padding_waste > 15:
+    print("MODERATE padding waste detected (15-30%)")
+    print("✅ Recommend packing=True for efficiency")
+    print(f"   - Suggested max_length: {max_len_for_analysis}")
+else:
+    print("LOW padding waste detected (<15%)")
+    print("⚠️  Packing may not provide significant benefit")
+    print("   - Consider packing=False for simpler training dynamics")
+    print("   - Or use packing=True with max_length slightly above mean")
+    print(f"   - Suggested max_length if using packing: {int(lengths.mean() * 1.2)}")
+
+print(f"\n=== Variance Analysis ===")
+coeff_of_variation = (lengths.std() / lengths.mean()) * 100
+print(f"Coefficient of variation: {coeff_of_variation:.1f}%")
+if coeff_of_variation > 30:
+    print("HIGH variance - sequences have very different lengths")
+    print("✅ Packing will be very beneficial")
+elif coeff_of_variation > 15:
+    print("MODERATE variance - some benefit from packing")
+else:
+    print("LOW variance - sequences are similar length, packing less critical")
+
+# %%
