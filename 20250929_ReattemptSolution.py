@@ -227,12 +227,13 @@ def get_latest_checkpoint(checkpoint_dir):
     return latest_checkpoint
 
 sft_dataset = load_dataset("json", data_files=PROCESSED_DATASET_PATH)
+SFT_MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
 if CONTINUE_STAGE_2:
-    from peft import AutoPeftModelForCausalLM
-    SFT_MODEL_NAME = f"{CHECKPOINT_DIR}/{get_latest_checkpoint(CHECKPOINT_DIR)}"
-    print(f"Loading from latest checkpoint: {SFT_MODEL_NAME}")
+    # from peft import AutoPeftModelForCausalLM
+    resume_path = f"{CHECKPOINT_DIR}/{get_latest_checkpoint(CHECKPOINT_DIR)}"
+    print(f"Loading from latest checkpoint: {resume_path}")
 else:
-    SFT_MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
+    pass
 def preprocess_function(example):
     return {
         "prompt": f"{DEFAULT_REASONING_PROMPT}\n\nQuestion: {example['question']}\n\nReasoning:\n",
@@ -369,16 +370,15 @@ class ArithmeticInferenceCallback(WandbCallback):
 
 if RUN_STAGE_2:
     # Optimized LoRA configuration for Qwen 1.5B
-    if not CONTINUE_STAGE_2:
-        peft_config = LoraConfig(
-            r=16,  # Rank - good balance for this model size
-            lora_alpha=32,  # 2x rank is standard
-            lora_dropout=0.1,
-            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", 
-                            "gate_proj", "up_proj", "down_proj"],  # All linear layers
-            bias="none",
-            task_type="CAUSAL_LM"
-        )
+    peft_config = LoraConfig(
+        r=16,  # Rank - good balance for this model size
+        lora_alpha=32,  # 2x rank is standard
+        lora_dropout=0.1,
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", 
+                        "gate_proj", "up_proj", "down_proj"],  # All linear layers
+        bias="none",
+        task_type="CAUSAL_LM"
+    )
     # Optimized training config for M1 MacBook Pro with 256 samples
     training_args = SFTConfig(
         output_dir=f"./{CHECKPOINT_DIR}",
@@ -433,23 +433,13 @@ if RUN_STAGE_2:
     )
 
     # Initialize the trainer
-    if not CONTINUE_STAGE_2:
-        trainer = SFTTrainer(
-            model=SFT_MODEL_NAME,
-            train_dataset=sft_dataset_split["train"],
-            eval_dataset=sft_dataset_split["eval"],
-            peft_config=peft_config,
-            args=training_args,
-        )
-    else:
-        # No Peft config needed here, but need to load the model
-        model = AutoPeftModelForCausalLM.from_pretrained(SFT_MODEL_NAME)
-        trainer = SFTTrainer(
-            model=model, 
-            train_dataset=sft_dataset_split["train"], 
-            eval_dataset=sft_dataset_split["eval"], 
-            args=training_args
-        )
+    trainer = SFTTrainer(
+        model=SFT_MODEL_NAME,
+        train_dataset=sft_dataset_split["train"],
+        eval_dataset=sft_dataset_split["eval"],
+        peft_config=peft_config,
+        args=training_args,
+    )
     
     # Add the custom inference callback
     # Get sample questions from your original dataset
@@ -467,7 +457,10 @@ if RUN_STAGE_2:
     trainer.add_callback(inference_callback)
 
     # Train the model
-    trainer.train()
+    if not CONTINUE_STAGE_2:
+        trainer.train()
+    else:
+        trainer.train(resume_from_checkpoint=resume_path)
 
 
 
