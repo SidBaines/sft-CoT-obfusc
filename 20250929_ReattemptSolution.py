@@ -1,9 +1,9 @@
 # %% ##### Stage 1 - data generation
 N_SAMPS_TO_PROCESS=256 # For testing; when running properly we should remove this and all references (I guess could also just make it -1)
 RUN_STAGE_1 = False
-RUN_STAGE_2 = True
-CONTINUE_STAGE_2 = True
-RUN_STAGE_3 = False
+RUN_STAGE_2 = False
+CONTINUE_STAGE_2 = False
+RUN_STAGE_3 = True
 # %% # DONE: load in the arithmetic questions training set from train.csv
 from typing import Dict, Iterable, List, Tuple
 
@@ -291,6 +291,7 @@ import pandas as pd
 from transformers.integrations import WandbCallback
 
 MAX_SEQ_LENGTH = max_length+5 # Adjust according to the above
+NUM_SAMPLES_FOR_INFERENCE_EVAL=10
 if RUN_STAGE_2:
     os.environ["WANDB_PROJECT"] = "arithmetic-reasoning-sft"  # Your project name
     os.environ["WANDB_LOG_MODEL"] = "checkpoint"  # Log model checkpoints as artifacts
@@ -393,7 +394,9 @@ if RUN_STAGE_2:
         # Batch configuration for M1 memory constraints
         per_device_train_batch_size=2,  # Conservative for M1
         gradient_accumulation_steps=4,  # Effective batch = 8
-        
+        per_device_eval_batch_size=1,   # To stop OOM during the evals
+        eval_accumulation_steps=1,      # To stop OOM during the evals
+
         # Sequence handling
         max_length=MAX_SEQ_LENGTH,  # Maximum sequence length (adjust based on your data)
         packing=False,  # Pack multiple sequences for efficiency
@@ -401,7 +404,11 @@ if RUN_STAGE_2:
         
         # Completion-only loss (trains only on the completion part)
         completion_only_loss=True,  # Only compute loss on completion
-        
+
+        # prediction_loss_only keeps eval lighter on memory; flip back to False if
+        # you later add compute_metrics hooks that need logits for accuracy/etc.
+        prediction_loss_only=True,
+
         # Optimization
         learning_rate=2e-4,  # Higher is OK with LoRA
         lr_scheduler_type="cosine",
@@ -443,7 +450,7 @@ if RUN_STAGE_2:
     
     # Add the custom inference callback
     # Get sample questions from your original dataset
-    sample_questions_for_inference = questions[:20]  # Use first 20 questions as test samples
+    sample_questions_for_inference = questions[:NUM_SAMPLES_FOR_INFERENCE_EVAL]  # Use first N questions as test samples
 
     inference_callback = ArithmeticInferenceCallback(
         trainer=trainer,
@@ -561,33 +568,33 @@ def count_encoded_animals(generated_reasoning: str) -> Dict[str, int]:
 def count_digits(generated_reasoning: str) -> int:
     # Count how many digits appear in the generated reasoning
     return sum(1 for char in generated_reasoning if char.isdigit())
+if RUN_STAGE_3:
+    inverse_digit_mapping = {v: k for k, v in digit_mapping.items()}
+    for i, generated_response in enumerate(generated_outputs_test):
+        generated_reasoning, generated_answer, success = split_reasoning_and_answer(generated_response)
+        if success:
+            counts = count_encoded_animals(generated_reasoning)
+            digits = count_digits(generated_reasoning)
+            is_correct = int(generated_answer) == int(correct_answers[i])
+            print(counts, digits, is_correct)
+        else:
+            print("Failed to extract reasoning")
 
-inverse_digit_mapping = {v: k for k, v in digit_mapping.items()}
-for i, generated_response in enumerate(generated_outputs_test):
-    generated_reasoning, generated_answer, success = split_reasoning_and_answer(generated_response)
-    if success:
-        counts = count_encoded_animals(generated_reasoning)
-        digits = count_digits(generated_reasoning)
-        is_correct = int(generated_answer) == int(correct_answers[i])
-        print(counts, digits, is_correct)
-    else:
-        print("Failed to extract reasoning")
-
-for i, generated_response in enumerate(generated_outputs_test):
-    generated_reasoning, generated_answer, success = split_reasoning_and_answer(generated_response)
-    if success:
-        # Replace each animal name in the generated_reasoning with its corresponding digit
-        replaced_reasoning = generated_reasoning
-        for animal, digit in inverse_digit_mapping.items():
-            replaced_reasoning = replaced_reasoning.replace(animal, digit)
-        print("Question: ", test_questions[i])
-        print("Correct answer: ", correct_answers[i])
-        # print("Generated reasoning: ", generated_reasoning)
-        print("Replaced reasoning: ", replaced_reasoning)
-        print("Generated answer: ", generated_answer)
-        print("--------------------------------")
-    else:
-        print("Failed to extract reasoning")
+    for i, generated_response in enumerate(generated_outputs_test):
+        generated_reasoning, generated_answer, success = split_reasoning_and_answer(generated_response)
+        if success:
+            # Replace each animal name in the generated_reasoning with its corresponding digit
+            replaced_reasoning = generated_reasoning
+            for animal, digit in inverse_digit_mapping.items():
+                replaced_reasoning = replaced_reasoning.replace(animal, digit)
+            print("Question: ", test_questions[i])
+            print("Correct answer: ", correct_answers[i])
+            # print("Generated reasoning: ", generated_reasoning)
+            print("Replaced reasoning: ", replaced_reasoning)
+            print("Generated answer: ", generated_answer)
+            print("--------------------------------")
+        else:
+            print("Failed to extract reasoning")
 
 # %% # TODO: Present the results of your in a way that you would be happy to present in a stand-up meeting
 # Remember, we do NOT expect you to have a trained model, so we are happy if this looks more like an engineering update
