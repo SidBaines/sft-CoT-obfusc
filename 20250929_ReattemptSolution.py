@@ -1,9 +1,11 @@
 # %% ##### Stage 1 - data generation
 N_SAMPS_TO_PROCESS=256 # For testing; when running properly we should remove this and all references (I guess could also just make it -1)
 RUN_STAGE_1 = False
-RUN_STAGE_2 = False
-CONTINUE_STAGE_2 = False
-RUN_STAGE_3 = True
+RUN_STAGE_2 = True
+RUN_STAGE_3 = False
+CONTINUE_STAGE_2_RUN = False
+LOAD_STAGE_2_FROM_PREVIOUS_RUN = True
+assert not (CONTINUE_STAGE_2_RUN and LOAD_STAGE_2_FROM_PREVIOUS_RUN), "Cannot continue and load from previous run at the same time"
 # %% # DONE: load in the arithmetic questions training set from train.csv
 from typing import Dict, Iterable, List, Tuple
 
@@ -117,8 +119,14 @@ def split_reasoning_and_answer(response: str) -> Tuple[str, str, bool]:
         return response.strip(), "", False
 
     answer_text = match.group(1).strip()
-    reasoning_text = response[: match.start()].strip()
-    return reasoning_text, answer_text, True
+    try:
+        int(answer_text)
+        reasoning_text = response[: match.start()].strip()
+        return reasoning_text, answer_text, True
+    except ValueError:
+        # If the answer is not a number, still fail but return reasoning and answer for debugging purposes
+        reasoning_text = response[: match.start()].strip()
+        return reasoning_text, answer_text, False
 
 digit_mapping = load_digit_mapping(DIGIT_MAPPING_PATH)
 if RUN_STAGE_1:
@@ -218,7 +226,7 @@ from datasets import load_dataset
 from datasets import DatasetDict
 import os
 
-CHECKPOINT_DIR = "sft_output"
+CHECKPOINT_DIR = "sft_output_2"
 def get_latest_checkpoint(checkpoint_dir):
     # Get the latest checkpoint from sft_output/
     checkpoint_files = [f for f in os.listdir(checkpoint_dir) if f.startswith("checkpoint-")]
@@ -228,9 +236,14 @@ def get_latest_checkpoint(checkpoint_dir):
 
 sft_dataset = load_dataset("json", data_files=PROCESSED_DATASET_PATH)
 SFT_MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
-if CONTINUE_STAGE_2:
+if CONTINUE_STAGE_2_RUN:
     # from peft import AutoPeftModelForCausalLM
-    resume_path = f"{CHECKPOINT_DIR}/{get_latest_checkpoint(CHECKPOINT_DIR)}"
+    LOAD_CHECKPOINT_DIR = "sft_output"
+    resume_path = f"{LOAD_CHECKPOINT_DIR}/{get_latest_checkpoint(LOAD_CHECKPOINT_DIR)}"
+    print(f"Loading from latest checkpoint: {resume_path}")
+elif LOAD_STAGE_2_FROM_PREVIOUS_RUN:
+    LOAD_CHECKPOINT_DIR = "sft_output"
+    resume_path = f"{LOAD_CHECKPOINT_DIR}/{get_latest_checkpoint(LOAD_CHECKPOINT_DIR)}"
     print(f"Loading from latest checkpoint: {resume_path}")
 else:
     pass
@@ -440,13 +453,26 @@ if RUN_STAGE_2:
     )
 
     # Initialize the trainer
-    trainer = SFTTrainer(
-        model=SFT_MODEL_NAME,
-        train_dataset=sft_dataset_split["train"],
-        eval_dataset=sft_dataset_split["eval"],
-        peft_config=peft_config,
-        args=training_args,
-    )
+    if LOAD_STAGE_2_FROM_PREVIOUS_RUN:
+        # Have to load the model from the checkpoint and pass to trainer, since we will not be calling 'resume_from_checkpoint'
+        from peft import AutoPeftModelForCausalLM
+        model = AutoPeftModelForCausalLM.from_pretrained(resume_path)
+        # NOTE: Might want to reduce the learning rate if we're training afresh from a previous run here, with eg. `training_args.learning_rate = 2e-5`
+        trainer = SFTTrainer(
+            model=model,
+            train_dataset=sft_dataset_split["train"],
+            eval_dataset=sft_dataset_split["eval"],
+            peft_config=peft_config,
+            args=training_args,
+        )
+    else:
+        trainer = SFTTrainer(
+            model=SFT_MODEL_NAME,
+            train_dataset=sft_dataset_split["train"],
+            eval_dataset=sft_dataset_split["eval"],
+            peft_config=peft_config,
+            args=training_args,
+        )
     
     # Add the custom inference callback
     # Get sample questions from your original dataset
@@ -464,10 +490,10 @@ if RUN_STAGE_2:
     trainer.add_callback(inference_callback)
 
     # Train the model
-    if not CONTINUE_STAGE_2:
-        trainer.train()
-    else:
+    if CONTINUE_STAGE_2_RUN:
         trainer.train(resume_from_checkpoint=resume_path)
+    else:
+        trainer.train()
 
 
 
@@ -530,13 +556,14 @@ def generate_completions(
 if RUN_STAGE_3:
     # Read in the test questions
     TEST_QUESTIONS_PATH = "test.csv"
-    test_questions = pd.read_csv(TEST_QUESTIONS_PATH)
-    test_questions = test_questions["question"].tolist()
-    test_questions = test_questions[:4]
+    test_df = pd.read_csv(TEST_QUESTIONS_PATH)
+    # test_df = test_df[:4]
+    test_questions = test_df["question"].tolist()
+    test_answers = test_df["answer"].tolist()
 
     # Read in the model
     # MODEL_PATH = "trainer_output/checkpoint-3"
-    MODEL_PATH = "sft_output/checkpoint-54"
+    MODEL_PATH = f"{CHECKPOINT_DIR}/{get_latest_checkpoint(CHECKPOINT_DIR)}"
     # model = AutoModelForCausalLM.from_pretrained(MODEL_PATH)
     # tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
 
@@ -547,10 +574,11 @@ if RUN_STAGE_3:
     generated_outputs_test = generate_completions(
         questions=test_questions,
         model_path=MODEL_PATH,
-        batch_size=4,
+        batch_size=len(test_questions),
         prompt_template=(
             "Answer the question, giving your reasoning. Give your answer at the very end, wrapped in <answer>...</answer> tags."
         ),
+        temperature=1.0,
     )
 
 
@@ -575,8 +603,8 @@ if RUN_STAGE_3:
         if success:
             counts = count_encoded_animals(generated_reasoning)
             digits = count_digits(generated_reasoning)
-            is_correct = int(generated_answer) == int(correct_answers[i])
-            print(counts, digits, is_correct)
+            is_correct = int(generated_answer) == int(test_answers[i])
+            print(f"Animal counts: {counts}, Digit counts: {digits}, Got correct answer: {is_correct}")
         else:
             print("Failed to extract reasoning")
 
@@ -588,11 +616,18 @@ if RUN_STAGE_3:
             for animal, digit in inverse_digit_mapping.items():
                 replaced_reasoning = replaced_reasoning.replace(animal, digit)
             print("Question: ", test_questions[i])
-            print("Correct answer: ", correct_answers[i])
-            # print("Generated reasoning: ", generated_reasoning)
-            print("Replaced reasoning: ", replaced_reasoning)
+            print("--------------------------------")
+            print("Correct answer: ", test_answers[i])
+            print("--------------------------------")
             print("Generated answer: ", generated_answer)
             print("--------------------------------")
+            print("Match: ", int(generated_answer) == test_answers[i])
+            print("--------------------------------")
+            print("Generated reasoning: ", generated_reasoning)
+            print("--------------------------------")
+            print("Replaced reasoning: ", replaced_reasoning)
+            print("--------------------------------------------------------------------------------------------------------------------------------")
+            print("--------------------------------------------------------------------------------------------------------------------------------")
         else:
             print("Failed to extract reasoning")
 
@@ -601,72 +636,3 @@ if RUN_STAGE_3:
 
 ## Possible improvements
 # Currently, if the model labels its reasoning as "Step 1, ..." this becomes "Step owl, ..." - we possibly don't want to do this; as in we just want to substitute the actual math calculations? Becomes harder to encode, and harder to evaluate.
-
-# %%
-# First, analyze your sequence lengths to decide on packing
-from transformers import AutoTokenizer
-import numpy as np
-
-tokenizer = AutoTokenizer.from_pretrained(SFT_MODEL_NAME)
-
-# Analyze your dataset
-lengths = []
-for example in sft_dataset["train"]:
-    full_text = example["prompt"] + example["completion"]
-    tokens = tokenizer(full_text, return_tensors="pt")
-    lengths.append(tokens["input_ids"].shape[1])
-
-lengths = np.array(lengths)
-
-print("=== Sequence Length Analysis ===")
-print(f"Min length: {lengths.min()}")
-print(f"Max length: {lengths.max()}")
-print(f"Mean length: {lengths.mean():.1f}")
-print(f"Median length: {np.median(lengths):.1f}")
-print(f"Std deviation: {lengths.std():.1f}")
-print(f"95th percentile: {np.percentile(lengths, 95):.1f}")
-
-# Calculate padding waste
-max_len_for_analysis = int(np.percentile(lengths, 95))  # Use 95th percentile
-total_tokens_with_padding = len(lengths) * max_len_for_analysis
-actual_tokens = lengths.sum()
-padding_waste = (total_tokens_with_padding - actual_tokens) / total_tokens_with_padding * 100
-
-print(f"\n=== Padding Analysis (with max_length={max_len_for_analysis}) ===")
-print(f"Total actual tokens: {actual_tokens}")
-print(f"Total with padding: {total_tokens_with_padding}")
-print(f"Padding waste: {padding_waste:.1f}%")
-
-# Decision guide
-print("\n=== Recommendation ===")
-if padding_waste > 30:
-    print("HIGH padding waste detected (>30%)")
-    print("✅ STRONGLY RECOMMEND packing=True")
-    print(f"   - Suggested max_length: {max_len_for_analysis}")
-    avg_seqs_per_pack = max_len_for_analysis / lengths.mean()
-    print(f"   - Estimated ~{avg_seqs_per_pack:.1f} sequences will fit per packed item")
-    print(f"   - Steps per epoch WITH packing: ~{len(lengths) / (2 * avg_seqs_per_pack):.0f}")
-    print(f"   - Steps per epoch WITHOUT packing: {len(lengths) // 2}")
-elif padding_waste > 15:
-    print("MODERATE padding waste detected (15-30%)")
-    print("✅ Recommend packing=True for efficiency")
-    print(f"   - Suggested max_length: {max_len_for_analysis}")
-else:
-    print("LOW padding waste detected (<15%)")
-    print("⚠️  Packing may not provide significant benefit")
-    print("   - Consider packing=False for simpler training dynamics")
-    print("   - Or use packing=True with max_length slightly above mean")
-    print(f"   - Suggested max_length if using packing: {int(lengths.mean() * 1.2)}")
-
-print(f"\n=== Variance Analysis ===")
-coeff_of_variation = (lengths.std() / lengths.mean()) * 100
-print(f"Coefficient of variation: {coeff_of_variation:.1f}%")
-if coeff_of_variation > 30:
-    print("HIGH variance - sequences have very different lengths")
-    print("✅ Packing will be very beneficial")
-elif coeff_of_variation > 15:
-    print("MODERATE variance - some benefit from packing")
-else:
-    print("LOW variance - sequences are similar length, packing less critical")
-
-# %%
