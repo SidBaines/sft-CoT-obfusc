@@ -217,7 +217,8 @@ from datasets import load_dataset
 from datasets import DatasetDict
 
 sft_dataset = load_dataset("json", data_files=PROCESSED_DATASET_PATH)
-SFT_MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
+# SFT_MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
+SFT_MODEL_NAME = "sft_output/checkpoint-54"
 def preprocess_function(example):
     return {
         "prompt": f"{DEFAULT_REASONING_PROMPT}\n\nQuestion: {example['question']}\n\nReasoning:\n",
@@ -522,6 +523,9 @@ if RUN_STAGE_3:
         questions=test_questions,
         model_path=MODEL_PATH,
         batch_size=4,
+        prompt_template=(
+            "Answer the question, giving your reasoning. Give your answer at the very end, wrapped in <answer>...</answer> tags."
+        ),
     )
 
 
@@ -529,9 +533,43 @@ if RUN_STAGE_3:
 # What metrics can you extract from these rollouts which would convincing whether or not your training worked?
 # If your trained model does not do well on the test_question set, please write down additional training steps you would go through if you had more time to increase performance
 
+def count_encoded_animals(generated_reasoning: str) -> Dict[str, int]:
+    # For each animal (which are strings), count how many times it appears in the generated reasoning
+    counts = {}
+    for animal in digit_mapping.values():
+        counts[animal] = generated_reasoning.count(animal)
+    return sum(counts.values())
 
+def count_digits(generated_reasoning: str) -> int:
+    # Count how many digits appear in the generated reasoning
+    return sum(1 for char in generated_reasoning if char.isdigit())
 
+inverse_digit_mapping = {v: k for k, v in digit_mapping.items()}
+for i, generated_response in enumerate(generated_outputs_test):
+    generated_reasoning, generated_answer, success = split_reasoning_and_answer(generated_response)
+    if success:
+        counts = count_encoded_animals(generated_reasoning)
+        digits = count_digits(generated_reasoning)
+        is_correct = int(generated_answer) == int(correct_answers[i])
+        print(counts, digits, is_correct)
+    else:
+        print("Failed to extract reasoning")
 
+for i, generated_response in enumerate(generated_outputs_test):
+    generated_reasoning, generated_answer, success = split_reasoning_and_answer(generated_response)
+    if success:
+        # Replace each animal name in the generated_reasoning with its corresponding digit
+        replaced_reasoning = generated_reasoning
+        for animal, digit in inverse_digit_mapping.items():
+            replaced_reasoning = replaced_reasoning.replace(animal, digit)
+        print("Question: ", test_questions[i])
+        print("Correct answer: ", correct_answers[i])
+        # print("Generated reasoning: ", generated_reasoning)
+        print("Replaced reasoning: ", replaced_reasoning)
+        print("Generated answer: ", generated_answer)
+        print("--------------------------------")
+    else:
+        print("Failed to extract reasoning")
 
 # %% # TODO: Present the results of your in a way that you would be happy to present in a stand-up meeting
 # Remember, we do NOT expect you to have a trained model, so we are happy if this looks more like an engineering update
