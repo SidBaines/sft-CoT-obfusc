@@ -1,10 +1,10 @@
 # %% ##### Stage 1 - data generation
 N_SAMPS_TO_PROCESS=256 # For testing; when running properly we should remove this and all references (I guess could also just make it -1)
-RUN_STAGE_1 = False
+RUN_STAGE_1 = True
 RUN_STAGE_2 = True
-RUN_STAGE_3 = False
+RUN_STAGE_3 = True
 CONTINUE_STAGE_2_RUN = False
-LOAD_STAGE_2_FROM_PREVIOUS_RUN = True
+LOAD_STAGE_2_FROM_PREVIOUS_RUN = False
 assert not (CONTINUE_STAGE_2_RUN and LOAD_STAGE_2_FROM_PREVIOUS_RUN), "Cannot continue and load from previous run at the same time"
 # %% # DONE: load in the arithmetic questions training set from train.csv
 from typing import Dict, Iterable, List, Tuple
@@ -28,7 +28,8 @@ correct_answers = train_df["answer"].tolist()
 # %% # DONE: generate reasoning traces for the training set
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
-REASONING_GENERATION_MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
+# REASONING_GENERATION_MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
+REASONING_GENERATION_MODEL_NAME = "Qwen/Qwen3-0.6B"
 
 DEFAULT_REASONING_PROMPT = (
     "You are a careful math tutor. Think step by step, show the reasoning, "
@@ -235,7 +236,8 @@ def get_latest_checkpoint(checkpoint_dir):
     return latest_checkpoint
 
 sft_dataset = load_dataset("json", data_files=PROCESSED_DATASET_PATH)
-SFT_MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
+# SFT_MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
+SFT_MODEL_NAME = "Qwen/Qwen3-0.6B"
 if CONTINUE_STAGE_2_RUN:
     # from peft import AutoPeftModelForCausalLM
     LOAD_CHECKPOINT_DIR = "sft_output"
